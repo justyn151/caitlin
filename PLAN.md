@@ -218,7 +218,8 @@ Optional CRT effect (scanlines/glow) at the very end, off by default.
 | Home | Smart: first non-blank character, press again for column 1 | ✓ |
 | Ctrl+Left / Ctrl+Right | Word jump | ✓ |
 | Ctrl+Home / Ctrl+End | Start / end of file | ✓ |
-| Ctrl+Up / Ctrl+Down | Scroll the view one line, cursor stays | ✓ |
+| Ctrl+Up / Ctrl+Down | Jump to the blank line before / after the block (like Emacs M-{ M-}); with Shift: select | ✓ |
+| Alt+Up / Alt+Down | Scroll the view one line, cursor stays | ✓ |
 | Backspace / Delete, Ctrl+Backspace / Ctrl+Delete | Delete character / word; Backspace in space indentation goes back to the previous tab stop | ✓ |
 | Enter | New line, keeps the indentation; one level deeper after `{`; between `{}` the `}` moves down | ✓ |
 | `}` | Typed on a blank line: lines up with its `{` | ✓ |
@@ -249,6 +250,7 @@ Optional CRT effect (scanlines/glow) at the very end, off by default.
 | Ctrl+F, Enter / Shift+Enter, F3 / Shift+F3 | Find (incremental, smart case, match count) / next / previous | ✓ |
 | Ctrl+H | Replace | M5 |
 | Ctrl+G | Go to line | M5 |
+| Ctrl+Space | Word completion (also opens by itself after 2 letters; Tab/Enter accept, Esc closes) | ✓ |
 | Ctrl+/ | Toggle comment (`//` in C, `#` in Makefiles and scripts) | ✓ |
 | Shift+Tab | Outdent the lines under the cursors | ✓ |
 | Ctrl+Shift+\ | Jump to the matching bracket (the bracket and its partner are highlighted) | ✓ |
@@ -285,7 +287,8 @@ blinking at 530 ms while the window has focus, steady when it doesn't.
 - [x] **M4 — C comfort**: auto-indent after `{` (and `{|}` split onto three lines), `}` lines
       up with its `{`, Backspace removes a whole indent level, bracket matching (skips
       comments and strings) with highlight and jump, toggle comment, indent/outdent selection.
-- [ ] **M5 — Full workbench** ← next: explorer new/rename/delete, command palette, quick
+- [ ] **M5 — Full workbench** ← next: simple word autocomplete (done: words from open files +
+      C keywords/libc names, nearest first), explorer new/rename/delete, command palette, quick
       open, Turbo-style dialogs (save as, find/replace, go to line, unsaved changes), warn when a file changed on disk.
 - [ ] **M6 — Build integration**: F9 runs `make` (configurable), output panel, parse
       `file:line:col` errors, Enter jumps to the error.

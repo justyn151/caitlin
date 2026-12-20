@@ -22,6 +22,8 @@ keys you already know (Ctrl+S, Ctrl+C, Ctrl+Z…), and runs on Windows, Linux an
 - **C comfort**: auto-indent after `{`, `}` lines up with its `{`, matching bracket
   highlight and jump, toggle comment, indent/outdent selected lines, smart Home,
   Backspace removes a whole indent level, Tab follows the file's tabs-or-spaces style.
+- **Word completion**: suggests words from your open files (plus C keywords and common
+  library names) as you type; Tab or Enter accepts.
 - **Multiple cursors**: Ctrl+D (next occurrence), Alt+click, Ctrl+Alt+Up/Down.
 - **Safe with your files**: saves are crash-safe (written to a temp file, flushed to disk,
   then swapped in), and CRLF/LF line endings and BOMs are kept as they were.
@@ -71,6 +73,9 @@ You can also drop files onto the window.
 | Ctrl+Alt+Up / Down, Alt+click | Add a cursor |
 | Esc | Close find / back to one cursor / clear selection |
 | Ctrl+Left / Right, Ctrl+Backspace / Delete | Move / delete by word |
+| Ctrl+Up / Down | Jump to the previous / next blank line (block by block) |
+| Alt+Up / Down | Scroll without moving the cursor |
+| Ctrl+Space | Word completion |
 | Ctrl+/ | Comment / uncomment lines |
 | Tab / Shift+Tab (lines selected) | Indent / outdent |
 | Ctrl+Shift+\ | Jump to the matching bracket |
