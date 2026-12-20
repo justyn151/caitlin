@@ -115,7 +115,7 @@ static struct {
     size_t roles_cap;
 } A;
 
-enum { MARK_SEL = 1, MARK_MATCH = 2 };
+enum { MARK_SEL = 1, MARK_MATCH = 2, MARK_BRACKET = 4 };
 
 /* ---- small helpers -------------------------------------------------------------- */
 
@@ -318,6 +318,147 @@ static size_t indent_end(Doc *d, size_t line)
     while (p < end && (buf_at(&d->buf, p) == ' ' || buf_at(&d->buf, p) == '\t'))
         p++;
     return p;
+}
+
+/* ---- brackets ------------------------------------------------------------------------- */
+
+#define MATCH_MAX_LINES 5000 /* how far bracket matching looks */
+
+/* A line with its syntax roles, for bracket scanning (own scratch: callers may
+ * be using A.line). roles is NULL for files that aren't C. */
+static struct {
+    char *text;
+    uint8_t *roles;
+    size_t cap;
+} M;
+
+static bool load_line(Doc *d, size_t line, size_t *len, const uint8_t **roles)
+{
+    size_t start = buf_line_start(&d->buf, line);
+    size_t n = buf_line_end(&d->buf, line) - start;
+    if (n + 1 > M.cap) {
+        size_t cap = M.cap ? M.cap : 256;
+        while (cap < n + 1)
+            cap *= 2;
+        char *t = realloc(M.text, cap);
+        if (t)
+            M.text = t;
+        uint8_t *r = realloc(M.roles, cap);
+        if (r)
+            M.roles = r;
+        if (!t || !r)
+            return false;
+        M.cap = cap;
+    }
+    buf_copy(&d->buf, start, n, M.text);
+    *len = n;
+    *roles = NULL;
+    if (d->is_c) {
+        syntax_c_line(M.text, (int)n, doc_syn_state(d, line), M.roles);
+        *roles = M.roles;
+    }
+    return true;
+}
+
+static bool in_code(const uint8_t *roles, size_t i)
+{
+    return !roles || (roles[i] != SYN_COMMENT && roles[i] != SYN_STRING);
+}
+
+/* Scans from byte `from` (inclusive) forward or backward for `partner` that
+ * isn't balanced by `same`; brackets in comments and strings don't count. */
+static bool scan_bracket(Doc *d, size_t from, bool forward, char same, char partner, size_t *out)
+{
+    size_t nlines = buf_line_count(&d->buf);
+    size_t line = buf_line_of(&d->buf, from);
+    size_t off = from - buf_line_start(&d->buf, line);
+    int depth = 0;
+    for (int n = 0; n < MATCH_MAX_LINES; n++) {
+        size_t len;
+        const uint8_t *roles;
+        if (!load_line(d, line, &len, &roles))
+            return false;
+        if (n > 0)
+            off = forward ? 0 : len;
+        else if (!forward)
+            off++; /* backward loops run i = off-1 .. 0 */
+        if (forward) {
+            for (size_t i = off; i < len; i++) {
+                char c = M.text[i];
+                if ((c != same && c != partner) || !in_code(roles, i))
+                    continue;
+                if (c == same)
+                    depth++;
+                else if (depth-- == 0)
+                    return *out = buf_line_start(&d->buf, line) + i, true;
+            }
+            if (++line >= nlines)
+                return false;
+        } else {
+            for (size_t i = off > len ? len : off; i-- > 0;) {
+                char c = M.text[i];
+                if ((c != same && c != partner) || !in_code(roles, i))
+                    continue;
+                if (c == same)
+                    depth++;
+                else if (depth-- == 0)
+                    return *out = buf_line_start(&d->buf, line) + i, true;
+            }
+            if (line-- == 0)
+                return false;
+        }
+    }
+    return false;
+}
+
+/* If there's a bracket at pos (in code), finds its partner. */
+static bool match_bracket(Doc *d, size_t pos, size_t *out)
+{
+    static const char pairs[] = "(){}[]";
+    if (pos >= buf_len(&d->buf))
+        return false;
+    char c = buf_at(&d->buf, pos);
+    const char *p = c ? strchr(pairs, c) : NULL;
+    if (!p)
+        return false;
+    size_t line = buf_line_of(&d->buf, pos), len;
+    const uint8_t *roles;
+    if (!load_line(d, line, &len, &roles) || !in_code(roles, pos - buf_line_start(&d->buf, line)))
+        return false;
+    int k = (int)(p - pairs);
+    bool opening = k % 2 == 0;
+    char partner = pairs[opening ? k + 1 : k - 1];
+    if (opening)
+        return scan_bracket(d, pos + 1, true, c, partner, out);
+    return pos > 0 && scan_bracket(d, pos - 1, false, c, partner, out);
+}
+
+/* The bracket next to a cursor (the one after it first, then the one before)
+ * and its partner. */
+static bool bracket_pair(Doc *d, size_t head, size_t *a, size_t *b)
+{
+    if (match_bracket(d, head, b)) {
+        *a = head;
+        return true;
+    }
+    if (head > 0 && match_bracket(d, head - 1, b)) {
+        *a = head - 1;
+        return true;
+    }
+    return false;
+}
+
+/* The indentation (text) of line, and one indent level of the file. */
+static size_t line_indent(Doc *d, size_t line, size_t *start)
+{
+    *start = buf_line_start(&d->buf, line);
+    return indent_end(d, line) - *start;
+}
+
+static const char *indent_unit(Doc *d, size_t *n)
+{
+    *n = d->indent_tabs ? 1 : TAB_WIDTH;
+    return d->indent_tabs ? "\t" : "        ";
 }
 
 /* ---- cursors -------------------------------------------------------------------------- */
@@ -597,9 +738,12 @@ typedef struct {
     const char *text;   /* replacement */
     size_t n;
     char *owned;        /* freed afterwards (if text was allocated) */
+    bool has_caret;     /* put the cursor at text + caret instead of after the text */
+    size_t caret;
 } Edit;
 
 typedef void (*EditFn)(Tab *t, Cur *c, int index, Edit *e, void *ctx);
+static bool dedent_close_brace(Doc *d, Cur *c, Edit *e);
 
 /* Runs one edit per cursor as a single undo step. Edits are applied from the
  * last cursor to the first so earlier positions stay valid. */
@@ -629,7 +773,7 @@ static void apply_edits(Tab *t, int kind, EditFn fn, void *ctx)
         if (!doc_replace(d, s, en - s, e[i].text, e[i].n))
             error_box("cedit", "Out of memory: the edit could not be completed.");
         Cur *c = &t->curs[i];
-        c->head = c->anchor = s + e[i].n;
+        c->head = c->anchor = s + (e[i].has_caret ? e[i].caret : e[i].n);
         limit = s;
         free(e[i].owned);
     }
@@ -661,6 +805,8 @@ static void type_fn(Tab *t, Cur *c, int i, Edit *e, void *ctx)
     e->end = cur_max(c);
     e->text = tc->s;
     e->n = tc->n;
+    if (tc->n == 1 && tc->s[0] == '}' && cur_empty(c) && !A.overwrite && dedent_close_brace(d, c, e))
+        return;
     if (A.overwrite && cur_empty(c)) {
         /* replace as many characters as are typed, but never the line break */
         size_t line_end = buf_line_end(&d->buf, buf_line_of(&d->buf, c->head));
@@ -696,10 +842,21 @@ static void del_fn(Tab *t, Cur *c, int i, Edit *e, void *ctx)
     e->end = cur_max(c);
     if (!cur_empty(c))
         return;
-    if (dc->forward)
+    if (dc->forward) {
         e->end = dc->word ? word_right(d, c->head) : next_char(d, c->head);
-    else
-        e->start = dc->word ? word_left(d, c->head) : prev_char(d, c->head);
+        return;
+    }
+    e->start = dc->word ? word_left(d, c->head) : prev_char(d, c->head);
+
+    /* Backspace in indentation made of spaces: back to the previous tab stop */
+    size_t ls = buf_line_start(&d->buf, buf_line_of(&d->buf, c->head));
+    if (dc->word || c->head == ls)
+        return;
+    for (size_t p = ls; p < c->head; p++)
+        if (buf_at(&d->buf, p) != ' ')
+            return;
+    size_t col = c->head - ls;
+    e->start = c->head - (col % TAB_WIDTH ? col % TAB_WIDTH : TAB_WIDTH);
 }
 
 static void delete_chars(Tab *t, bool forward, bool word)
@@ -711,7 +868,8 @@ static void delete_chars(Tab *t, bool forward, bool word)
     apply_edits(t, any_sel || word ? EDIT_OTHER : EDIT_DELETE, del_fn, &dc);
 }
 
-/* Enter: new line that keeps the current line's indentation */
+/* Enter: new line that keeps the current line's indentation, one level deeper
+ * after `{`. Between `{` and `}` the `}` goes to its own line below. */
 static void enter_fn(Tab *t, Cur *c, int i, Edit *e, void *ctx)
 {
     (void)i;
@@ -725,13 +883,63 @@ static void enter_fn(Tab *t, Cur *c, int i, Edit *e, void *ctx)
     if (ind > e->start)
         ind = e->start;
     size_t n = ind - start;
-    e->owned = malloc(n + 1);
+
+    /* last character before the cursor, ignoring spaces */
+    size_t p = e->start;
+    while (p > start && (buf_at(&d->buf, p - 1) == ' ' || buf_at(&d->buf, p - 1) == '\t'))
+        p--;
+    bool after_open = p > start && buf_at(&d->buf, p - 1) == '{';
+    bool before_close = after_open && e->end < buf_len(&d->buf) && buf_at(&d->buf, e->end) == '}';
+    if (after_open)
+        e->start = p; /* drop spaces left at the end of the line */
+
+    size_t un;
+    const char *unit = indent_unit(d, &un);
+    size_t total = 1 + n + (after_open ? un : 0) + (before_close ? 1 + n : 0);
+    e->owned = malloc(total);
     if (!e->owned)
         return;
-    e->owned[0] = '\n';
-    buf_copy(&d->buf, start, n, e->owned + 1);
+    char *o = e->owned;
+    *o++ = '\n';
+    buf_copy(&d->buf, start, n, o);
+    o += n;
+    if (after_open) {
+        memcpy(o, unit, un);
+        o += un;
+    }
+    if (before_close) {
+        e->has_caret = true;
+        e->caret = (size_t)(o - e->owned);
+        *o++ = '\n';
+        buf_copy(&d->buf, start, n, o);
+        o += n;
+    }
+    e->text = e->owned;
+    e->n = total;
+}
+
+/* Typing `}` on a line that is blank before the cursor lines it up with its `{`. */
+static bool dedent_close_brace(Doc *d, Cur *c, Edit *e)
+{
+    size_t line = buf_line_of(&d->buf, c->head);
+    size_t ls = buf_line_start(&d->buf, line);
+    if (c->head == ls || indent_end(d, line) < c->head)
+        return false;
+    size_t open;
+    if (!scan_bracket(d, c->head - 1, false, '}', '{', &open))
+        return false;
+    size_t ostart;
+    size_t n = line_indent(d, buf_line_of(&d->buf, open), &ostart);
+    e->owned = malloc(n + 1);
+    if (!e->owned)
+        return false;
+    buf_copy(&d->buf, ostart, n, e->owned);
+    e->owned[n] = '}';
+    e->start = ls;
+    e->end = c->head;
     e->text = e->owned;
     e->n = n + 1;
+    return true;
 }
 
 /* Tab: a tab character or spaces to the next tab stop, following the file */
@@ -749,6 +957,230 @@ static void tab_fn(Tab *t, Cur *c, int i, Edit *e, void *ctx)
         e->text = "        ";
         e->n = (size_t)(TAB_WIDTH - col_of(d, e->start) % TAB_WIDTH);
     }
+}
+
+/* ---- whole-line commands (indent, outdent, comment) ---- */
+
+/* The lines covered by the cursors, ascending, each once. A selection ending at
+ * the very start of a line doesn't include that line. Returns NULL on failure. */
+static size_t *cursor_lines(Tab *t, size_t *count)
+{
+    Doc *d = tab_doc(t);
+    size_t total = 0;
+    for (int i = 0; i < t->ncurs; i++) {
+        Cur *c = &t->curs[i];
+        size_t a = buf_line_of(&d->buf, cur_min(c)), b = buf_line_of(&d->buf, cur_max(c));
+        if (b > a && cur_max(c) == buf_line_start(&d->buf, b))
+            b--;
+        total += b - a + 1;
+    }
+    size_t *lines = malloc(total * sizeof *lines);
+    if (!lines)
+        return NULL;
+    size_t n = 0;
+    for (int i = 0; i < t->ncurs; i++) { /* cursors are sorted, so lines come out sorted */
+        Cur *c = &t->curs[i];
+        size_t a = buf_line_of(&d->buf, cur_min(c)), b = buf_line_of(&d->buf, cur_max(c));
+        if (b > a && cur_max(c) == buf_line_start(&d->buf, b))
+            b--;
+        for (size_t l = a; l <= b; l++)
+            if (n == 0 || lines[n - 1] < l)
+                lines[n++] = l;
+    }
+    *count = n;
+    return lines;
+}
+
+static bool line_blank(Doc *d, size_t line)
+{
+    return indent_end(d, line) == buf_line_end(&d->buf, line);
+}
+
+typedef struct {
+    size_t pos, ndel;
+    const char *ins;
+    size_t nins;
+} LineEdit;
+
+typedef bool (*LineFn)(Doc *d, size_t line, void *ctx, LineEdit *out);
+
+/* Applies fn to every line under the cursors, last line first, as one undo
+ * step. Cursors move with the text. */
+static void edit_lines(Tab *t, LineFn fn, void *ctx, size_t *lines, size_t n)
+{
+    Doc *d = tab_doc(t);
+    Sel *before = sels_of(t);
+    if (!before)
+        return;
+    doc_begin(d, EDIT_OTHER, before, t->ncurs, plat_ticks_ms());
+    for (size_t i = n; i-- > 0;) {
+        LineEdit le;
+        if (!fn(d, lines[i], ctx, &le) || !doc_replace(d, le.pos, le.ndel, le.ins, le.nins))
+            continue;
+        /* a plain cursor right where text was inserted moves after it */
+        for (int k = 0; k < t->ncurs && le.nins; k++) {
+            Cur *c = &t->curs[k];
+            if (cur_empty(c) && c->head == le.pos)
+                c->head = c->anchor = le.pos + le.nins;
+        }
+    }
+    for (int i = 0; i < t->ncurs; i++)
+        t->curs[i].goal = col_of(d, t->curs[i].head);
+    normalize(t);
+    Sel *after = sels_of(t);
+    doc_end(d, after, after ? t->ncurs : 0);
+    free(after);
+    free(before);
+    t->follow = true;
+}
+
+static bool indent_line_fn(Doc *d, size_t line, void *ctx, LineEdit *out)
+{
+    (void)ctx;
+    if (line_blank(d, line))
+        return false;
+    out->pos = buf_line_start(&d->buf, line);
+    out->ndel = 0;
+    out->ins = indent_unit(d, &out->nins);
+    return true;
+}
+
+static bool outdent_line_fn(Doc *d, size_t line, void *ctx, LineEdit *out)
+{
+    (void)ctx;
+    size_t ls = buf_line_start(&d->buf, line), end = buf_line_end(&d->buf, line);
+    size_t n = 0;
+    if (ls < end && buf_at(&d->buf, ls) == '\t')
+        n = 1;
+    else
+        while (n < TAB_WIDTH && ls + n < end && buf_at(&d->buf, ls + n) == ' ')
+            n++;
+    if (n == 0)
+        return false;
+    *out = (LineEdit){ ls, n, NULL, 0 };
+    return true;
+}
+
+static void indent_lines(Tab *t, bool outdent)
+{
+    normalize(t);
+    size_t n, *lines = cursor_lines(t, &n);
+    if (!lines)
+        return;
+    edit_lines(t, outdent ? outdent_line_fn : indent_line_fn, NULL, lines, n);
+    free(lines);
+}
+
+/* Line comment marker for the document's language, or NULL. */
+static const char *comment_token(Doc *d)
+{
+    if (d->is_c)
+        return "//";
+    static const char *hash_names[] = { "Makefile", "makefile", "GNUmakefile", "CMakeLists.txt" };
+    static const char *hash_exts[] = { ".mk", ".sh", ".py", ".ini", ".cfg", ".conf", ".toml",
+                                       ".yml", ".yaml", ".cmake", ".rb", ".pl" };
+    for (size_t i = 0; i < sizeof hash_names / sizeof *hash_names; i++)
+        if (strcmp(d->name, hash_names[i]) == 0)
+            return "#";
+    const char *dot = strrchr(d->name, '.');
+    for (size_t i = 0; dot && i < sizeof hash_exts / sizeof *hash_exts; i++)
+        if (strcmp(dot, hash_exts[i]) == 0)
+            return "#";
+    return NULL;
+}
+
+typedef struct {
+    const char *tok;
+    size_t ntok;
+    bool remove;
+    int col;            /* add: column where the markers go (the smallest indentation) */
+    char ins[8];
+} CommentCtx;
+
+static bool line_commented(Doc *d, size_t line, const CommentCtx *cc)
+{
+    size_t p = indent_end(d, line), end = buf_line_end(&d->buf, line);
+    if (end - p < cc->ntok)
+        return false;
+    for (size_t k = 0; k < cc->ntok; k++)
+        if (buf_at(&d->buf, p + k) != cc->tok[k])
+            return false;
+    return true;
+}
+
+static bool comment_line_fn(Doc *d, size_t line, void *ctx, LineEdit *out)
+{
+    const CommentCtx *cc = ctx;
+    if (line_blank(d, line))
+        return false;
+    if (cc->remove) {
+        size_t p = indent_end(d, line);
+        size_t n = cc->ntok;
+        if (p + n < buf_line_end(&d->buf, line) && buf_at(&d->buf, p + n) == ' ')
+            n++; /* the space after the marker goes too */
+        *out = (LineEdit){ p, n, NULL, 0 };
+    } else {
+        *out = (LineEdit){ pos_at_col(d, line, cc->col), 0, cc->ins, cc->ntok + 1 };
+    }
+    return true;
+}
+
+/* Ctrl+/: comment out the lines under the cursors, or uncomment them if they
+ * all are (blank lines don't count). */
+static void toggle_comment(Tab *t)
+{
+    Doc *d = tab_doc(t);
+    CommentCtx cc = { .tok = comment_token(d) };
+    if (!cc.tok)
+        return;
+    cc.ntok = strlen(cc.tok);
+    snprintf(cc.ins, sizeof cc.ins, "%s ", cc.tok);
+
+    normalize(t);
+    size_t n, *lines = cursor_lines(t, &n);
+    if (!lines)
+        return;
+    bool any = false, all = true;
+    cc.col = INT32_MAX;
+    for (size_t i = 0; i < n; i++) {
+        if (line_blank(d, lines[i]))
+            continue;
+        any = true;
+        all &= line_commented(d, lines[i], &cc);
+        int col = col_of(d, indent_end(d, lines[i]));
+        if (col < cc.col)
+            cc.col = col;
+    }
+    if (any) {
+        cc.remove = all;
+        edit_lines(t, comment_line_fn, &cc, lines, n);
+    }
+    free(lines);
+}
+
+static bool selection_spans_lines(Tab *t)
+{
+    Doc *d = tab_doc(t);
+    for (int i = 0; i < t->ncurs; i++)
+        if (buf_line_of(&d->buf, cur_min(&t->curs[i])) != buf_line_of(&d->buf, cur_max(&t->curs[i])))
+            return true;
+    return false;
+}
+
+/* Ctrl+Shift+\: every cursor jumps to the bracket matching the one next to it. */
+static void jump_to_bracket(Tab *t)
+{
+    Doc *d = tab_doc(t);
+    for (int i = 0; i < t->ncurs; i++) {
+        Cur *c = &t->curs[i];
+        size_t a, b;
+        if (bracket_pair(d, c->head, &a, &b)) {
+            c->head = c->anchor = b;
+            c->goal = col_of(d, b);
+        }
+    }
+    normalize(t);
+    t->follow = true;
 }
 
 /* Cut: delete selections, or whole lines for empty cursors */
@@ -1127,6 +1559,9 @@ void app_shutdown(void)
     free(A.roles);
     free(A.marks);
     free(A.line_clip);
+    free(M.text);
+    free(M.roles);
+    memset(&M, 0, sizeof M);
     memset(&A, 0, sizeof A);
 }
 
@@ -1202,14 +1637,20 @@ static void draw_line(Screen *s, int x, int y, int w, int left, const char *line
         int mark = marks ? marks[off] : 0;
         uint32_t cp = utf8_next(&p, end);
         uint32_t fg = role_color(role), bg = t->bg;
+        uint8_t attr_extra = 0;
         if (mark & MARK_SEL) {
             fg = t->sel_fg;
             bg = t->sel_bg;
+        } else if (mark & MARK_BRACKET) {
+            fg = t->bracket_fg;
+            bg = t->bracket_bg;
+            attr_extra = ATTR_BOLD;
         } else if (mark & MARK_MATCH) {
             fg = t->match_fg;
             bg = t->match_bg;
         }
         uint8_t attr = (role == SYN_KEYWORD && t->bold_keywords) ? ATTR_BOLD : 0;
+        attr |= attr_extra;
         int next = advance_col(col, cp);
         if (cp == '\t')
             cp = ' ';
@@ -1429,6 +1870,9 @@ static void draw_pane(Screen *s, int pi, bool focused)
         tab->left = 0;
 
     bool show_matches = A.find.open && A.find.pane == pi && A.find.len > 0;
+    size_t br_a = SIZE_MAX, br_b = SIZE_MAX; /* bracket at the cursor and its partner */
+    if (focused && !bracket_pair(d, pc->head, &br_a, &br_b))
+        br_a = br_b = SIZE_MAX;
     SynState st = doc_syn_state(d, tab->top);
     for (int row = 0; row < bh; row++) {
         size_t li = tab->top + (size_t)row;
@@ -1462,6 +1906,10 @@ static void draw_pane(Screen *s, int pi, bool focused)
             }
             if (show_matches)
                 mark_matches(text, len, A.marks);
+            if (br_a >= ls && br_a < le)
+                A.marks[br_a - ls] |= MARK_BRACKET;
+            if (br_b >= ls && br_b < le)
+                A.marks[br_b - ls] |= MARK_BRACKET;
             marks = A.marks;
         }
         draw_line(s, bx + gw, by + row, tw, tab->left, text, len, roles, marks, eol_sel);
@@ -1741,7 +2189,12 @@ static bool handle_global_key(int key, unsigned mods)
         focus_pane(1);
         return true;
     case '\\':
-        cycle_split();
+        if (shift) { /* Ctrl+Shift+\: jump to the matching bracket */
+            if (t)
+                jump_to_bracket(t);
+        } else {
+            cycle_split();
+        }
         return true;
     case 's':
         if (t)
@@ -1791,6 +2244,9 @@ static bool handle_global_key(int key, unsigned mods)
         return true;
     case 'f':
         open_find();
+        return true;
+    case '/':
+        toggle_comment(t);
         return true;
     }
     return false;
@@ -1955,7 +2411,13 @@ static void handle_editor_key(int key, unsigned mods)
             apply_edits(t, EDIT_OTHER, enter_fn, NULL);
         break;
     case KEY_TAB:
-        if (!ctrl)
+        if (ctrl)
+            break;
+        if (shift)
+            indent_lines(t, true);
+        else if (selection_spans_lines(t))
+            indent_lines(t, false);
+        else
             apply_edits(t, EDIT_OTHER, tab_fn, NULL);
         break;
     case KEY_INSERT:

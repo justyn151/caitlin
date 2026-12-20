@@ -103,7 +103,7 @@ int main(int argc, char **argv)
      *   CEDIT_TYPE="text"  type into the focused pane; \n = Enter, and key names
      *                      in braces: {left} {right} {up} {down} {home} {end}
      *                      {pgup} {pgdn} {bs} {del} {tab} {ins} {esc} {f3} {f5} or one
-     *                      character; prefixes c- s- a- = Ctrl, Shift, Alt: {c-s-z}
+     *                      character; prefixes c- s- a- = Ctrl, Shift, Alt: {c-s-z}, {lb} {rb} type { }
      *   CEDIT_KEYS="tl\"   press Ctrl+<key> for each char (l = Ctrl+Shift+L)
      *   CEDIT_SCREENSHOT=out.png   save the first frame and quit (settings untouched)
      *   CEDIT_DUMP=1       with CEDIT_SCREENSHOT: also print the grid as text */
@@ -130,6 +130,13 @@ int main(int argc, char **argv)
                 else if (strncmp(n, "s-", 2) == 0) mods |= MOD_SHIFT;
                 else if (strncmp(n, "a-", 2) == 0) mods |= MOD_ALT;
                 else break;
+            }
+            if (close - n == 2 && (strncmp(n, "lb", 2) == 0 || strncmp(n, "rb", 2) == 0)) {
+                one[0] = n[0] == 'l' ? '{' : '}'; /* {lb} {rb}: type a brace */
+                tev.text = one;
+                k = close;
+                app_handle(&tev);
+                continue;
             }
             if (close - n == 1) /* a single character: {c-z} */
                 tev = (Event){ .type = EV_KEY, .key = (unsigned char)*n, .mods = mods };

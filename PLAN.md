@@ -219,9 +219,10 @@ Optional CRT effect (scanlines/glow) at the very end, off by default.
 | Ctrl+Left / Ctrl+Right | Word jump | ✓ |
 | Ctrl+Home / Ctrl+End | Start / end of file | ✓ |
 | Ctrl+Up / Ctrl+Down | Scroll the view one line, cursor stays | ✓ |
-| Backspace / Delete, Ctrl+Backspace / Ctrl+Delete | Delete character / word | ✓ |
-| Enter | New line, keeps the current indentation | ✓ |
-| Tab | Tab or spaces, following the file's style | ✓ |
+| Backspace / Delete, Ctrl+Backspace / Ctrl+Delete | Delete character / word; Backspace in space indentation goes back to the previous tab stop | ✓ |
+| Enter | New line, keeps the indentation; one level deeper after `{`; between `{}` the `}` moves down | ✓ |
+| `}` | Typed on a blank line: lines up with its `{` | ✓ |
+| Tab | Tab or spaces, following the file's style; with lines selected: indent them | ✓ |
 | Insert | Overwrite mode (half-block cursor, `Ovr` in the border) | ✓ |
 | Ctrl+S | Save | ✓ |
 | Ctrl+W | Close tab (asks if unsaved) | ✓ |
@@ -248,8 +249,9 @@ Optional CRT effect (scanlines/glow) at the very end, off by default.
 | Ctrl+F, Enter / Shift+Enter, F3 / Shift+F3 | Find (incremental, smart case, match count) / next / previous | ✓ |
 | Ctrl+H | Replace | M5 |
 | Ctrl+G | Go to line | M5 |
-| Ctrl+/ | Toggle comment | M4 |
-| Tab / Shift+Tab | Indent / outdent selection | M4 |
+| Ctrl+/ | Toggle comment (`//` in C, `#` in Makefiles and scripts) | ✓ |
+| Shift+Tab | Outdent the lines under the cursors | ✓ |
+| Ctrl+Shift+\ | Jump to the matching bracket (the bracket and its partner are highlighted) | ✓ |
 | Ctrl+P / Ctrl+Shift+P | Quick open / Command palette | M5 |
 | F9 / Ctrl+F9 | Build / Build & run | M6 |
 
@@ -280,9 +282,10 @@ blinking at 530 ms while the window has focus, steady when it doesn't.
       drag, word/line clicks), system clipboard, incremental find box, **multiple cursors**
       (Ctrl+D, Alt+click, Ctrl+Alt+Up/Down), explorer folder tree (moved up from M5), Ctrl+E
       toggles explorer / editor.
-- [ ] **M4 — C comfort** ← next: smarter auto-indent (after `{`), Backspace removes a whole indent
-      level, bracket matching, toggle comment, indent/outdent selection.
-- [ ] **M5 — Full workbench**: explorer new/rename/delete, command palette, quick
+- [x] **M4 — C comfort**: auto-indent after `{` (and `{|}` split onto three lines), `}` lines
+      up with its `{`, Backspace removes a whole indent level, bracket matching (skips
+      comments and strings) with highlight and jump, toggle comment, indent/outdent selection.
+- [ ] **M5 — Full workbench** ← next: explorer new/rename/delete, command palette, quick
       open, Turbo-style dialogs (save as, find/replace, go to line, unsaved changes), warn when a file changed on disk.
 - [ ] **M6 — Build integration**: F9 runs `make` (configurable), output panel, parse
       `file:line:col` errors, Enter jumps to the error.

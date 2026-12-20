@@ -12,6 +12,7 @@ typedef struct {
     uint32_t bg, text, keyword, comment, string, number, preproc;
     uint32_t sel_bg, sel_fg;
     uint32_t match_bg, match_fg;     /* find results */
+    uint32_t bracket_bg, bracket_fg; /* the bracket matching the one at the cursor */
     uint32_t cursor;
     uint32_t gutter;
     bool bold_keywords;

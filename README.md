@@ -18,8 +18,10 @@ keys you already know (Ctrl+S, Ctrl+C, Ctrl+Z…), and runs on Windows, Linux an
 - **Explorer** sidebar with a folder tree, **tabs**, and **split** panes (side by side or
   stacked), resizable with the mouse or Alt+Shift+arrows.
 - **Editing**: undo/redo, selections, system clipboard, incremental find with match count,
-  C syntax highlighting, smart Home, indentation kept on Enter, Tab follows the file's
-  tabs-or-spaces style, overwrite mode.
+  C syntax highlighting, overwrite mode.
+- **C comfort**: auto-indent after `{`, `}` lines up with its `{`, matching bracket
+  highlight and jump, toggle comment, indent/outdent selected lines, smart Home,
+  Backspace removes a whole indent level, Tab follows the file's tabs-or-spaces style.
 - **Multiple cursors**: Ctrl+D (next occurrence), Alt+click, Ctrl+Alt+Up/Down.
 - **Safe with your files**: saves are crash-safe (written to a temp file, flushed to disk,
   then swapped in), and CRLF/LF line endings and BOMs are kept as they were.
@@ -69,6 +71,9 @@ You can also drop files onto the window.
 | Ctrl+Alt+Up / Down, Alt+click | Add a cursor |
 | Esc | Close find / back to one cursor / clear selection |
 | Ctrl+Left / Right, Ctrl+Backspace / Delete | Move / delete by word |
+| Ctrl+/ | Comment / uncomment lines |
+| Tab / Shift+Tab (lines selected) | Indent / outdent |
+| Ctrl+Shift+\ | Jump to the matching bracket |
 | Ctrl+E | Explorer ↔ editor |
 | Ctrl+B | Show / hide explorer |
 | Ctrl+\ | Split: side by side → stacked → single |
@@ -85,8 +90,8 @@ its parent, F5 to refresh. One click opens a folder, a double-click opens a file
 
 ## Status
 
-Working and used daily, still growing. Next up: C comfort (auto-indent after `{`, bracket
-matching, toggle comment), then a command palette, quick open and Turbo-style dialogs, then
+Working and used daily, still growing. Next up: a command palette, quick open and
+Turbo-style dialogs (Save As, Find/Replace, Go to Line), then
 build integration (F9 runs `make` and jumps to errors). See [PLAN.md](PLAN.md) for the full
 plan.
 
