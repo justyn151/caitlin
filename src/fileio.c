@@ -5,7 +5,7 @@
  * A crash or power loss leaves either the old file or the new one, never a
  * half-written mix. Paths are UTF-8 on every platform. */
 #ifndef _WIN32
-#define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700 /* POSIX 2008 + XSI: realpath() is XSI, hidden by _POSIX_C_SOURCE on glibc */
 #endif
 
 #include "platform.h"
