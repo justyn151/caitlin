@@ -1,0 +1,2286 @@
+/* app.c - the workbench: explorer sidebar, editor panes, tabs and splits,
+ * and the editing commands that act on the focused pane.
+ *
+ * Every view (tab) has one or more cursors. Each cursor is a selection
+ * (anchor..head); a plain cursor has anchor == head. Editing commands work on
+ * all cursors at once, as one undo step. */
+#include "app.h"
+#include "doc.h"
+#include "explorer.h"
+#include "render.h"
+#include "syntax.h"
+#include "theme.h"
+#include "ui.h"
+#include "utf8.h"
+
+#include <ctype.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define MAX_DOCS      256
+#define MAX_TABS      32
+#define MAX_PANES     2
+#define TAB_WIDTH     4
+#define SIDEBAR_MIN_W 16
+#define SIDEBAR_MAX_W 30
+#define MIN_PANE_COLS 10
+#define MIN_PANE_ROWS 4
+#define BLINK_MS      530  /* the Windows default caret blink rate */
+#define FIND_MAX      255
+
+typedef struct {
+    size_t head, anchor;
+    int goal;           /* column Up/Down try to stay in */
+    bool primary;       /* the main cursor: the view follows it */
+} Cur;
+
+/* A tab is a view of a document; two tabs (e.g. in a split) can show the same
+ * document with their own cursors and scroll position. */
+typedef struct {
+    int doc;            /* index into A.docs */
+    Cur *curs;          /* sorted by position, never overlapping, at least one */
+    int ncurs, curs_cap;
+    size_t top;         /* first visible line */
+    int left;           /* first visible column */
+    bool follow;        /* scroll to show the main cursor at the next draw */
+} Tab;
+
+typedef struct {
+    int x0, x1;         /* screen columns of a tab label in the top border */
+} TabHit;
+
+typedef struct {
+    Tab tabs[MAX_TABS];
+    int ntabs, active;
+    Rect rect;
+    int body_h;         /* text rows */
+    int text_x, text_y, text_w; /* where the text starts on screen (after the gutter) */
+    TabHit hits[MAX_TABS];
+    int nhits;
+} Pane;
+
+enum { SPLIT_NONE, SPLIT_SIDE, SPLIT_STACK };
+enum { DRAG_NONE, DRAG_SIDEBAR, DRAG_SPLIT, DRAG_SELECT };
+
+static struct {
+    char *root;
+
+    bool sidebar;
+    int side_sel, side_top;
+    bool side_follow;   /* scroll the explorer to keep the selection visible */
+    Rect side_rect;
+
+    Doc *docs[MAX_DOCS]; /* NULL = free slot */
+
+    Pane panes[MAX_PANES];
+    int split;
+    int focus;          /* -1 = explorer, else pane index */
+    int last_pane;      /* pane that files opened from the explorer go to */
+
+    /* layout: sizes survive window resizes */
+    int cols, rows;     /* screen size at the last draw */
+    Rect area;          /* where the panes go (screen minus explorer) */
+    int side_w;         /* explorer width in columns, 0 = automatic */
+    float split_frac;   /* share of the area that pane 0 gets */
+    int drag;           /* DRAG_*: a border or a selection being dragged */
+    int drag_off;       /* grab offset from the border being dragged */
+    int drag_pane;      /* pane of a selection drag */
+
+    bool win_focused;
+    uint64_t blink_epoch;
+    bool overwrite;     /* Insert key: overwrite mode */
+
+    /* find bar */
+    struct {
+        bool open;
+        bool focused;   /* typing goes into the find field */
+        bool fresh;     /* the first key typed replaces the prefilled text */
+        int pane;
+        char text[FIND_MAX + 1];
+        int len;
+        size_t origin;  /* where the search started (incremental search) */
+    } find;
+
+    const Theme *theme;
+    bool line_numbers;
+    float wheel_acc;
+    char *line_clip;    /* clipboard text of the last whole-line copy (no selection) */
+
+    char *line;         /* scratch copy of one line */
+    size_t line_cap;
+    uint8_t *roles;     /* syntax role per byte of a line */
+    uint8_t *marks;     /* selection/match flags per byte of a line */
+    size_t roles_cap;
+} A;
+
+enum { MARK_SEL = 1, MARK_MATCH = 2 };
+
+/* ---- small helpers -------------------------------------------------------------- */
+
+static int pane_count(void)
+{
+    return A.split == SPLIT_NONE ? 1 : 2;
+}
+
+static int clampi(int v, int lo, int hi)
+{
+    if (hi < lo)
+        hi = lo;
+    return v < lo ? lo : v > hi ? hi : v;
+}
+
+static char *dup_str(const char *s)
+{
+    size_t n = strlen(s) + 1;
+    char *p = malloc(n);
+    if (p)
+        memcpy(p, s, n);
+    return p;
+}
+
+static int text_width(const char *s)
+{
+    const char *end = s + strlen(s);
+    int n = 0;
+    while (s < end) {
+        utf8_next(&s, end);
+        n++;
+    }
+    return n;
+}
+
+static void error_box(const char *title, const char *msg)
+{
+    const char *ok[] = { "OK" };
+    plat_message_box(title, msg, ok, 1);
+}
+
+static Pane *focused_pane(void)
+{
+    return A.focus >= 0 ? &A.panes[A.focus] : NULL;
+}
+
+static Tab *focused_tab(void)
+{
+    Pane *p = focused_pane();
+    return p && p->ntabs ? &p->tabs[p->active] : NULL;
+}
+
+static Doc *tab_doc(const Tab *t)
+{
+    return A.docs[t->doc];
+}
+
+/* Copies line `line` of d into the scratch buffer; returns its length. */
+static size_t get_line(Doc *d, size_t line, const char **out)
+{
+    size_t start = buf_line_start(&d->buf, line);
+    size_t len = buf_line_end(&d->buf, line) - start;
+    if (len + 1 > A.line_cap) {
+        size_t cap = A.line_cap ? A.line_cap : 256;
+        while (cap < len + 1)
+            cap *= 2;
+        char *p = realloc(A.line, cap);
+        if (!p) {
+            *out = "";
+            return 0;
+        }
+        A.line = p;
+        A.line_cap = cap;
+    }
+    buf_copy(&d->buf, start, len, A.line);
+    A.line[len] = '\0';
+    *out = A.line;
+    return len;
+}
+
+/* ---- columns and positions ------------------------------------------------------ */
+
+static int advance_col(int col, uint32_t cp)
+{
+    return cp == '\t' ? col + TAB_WIDTH - col % TAB_WIDTH : col + 1;
+}
+
+/* Display column of byte position pos (tabs expanded, one column per character). */
+static int col_of(Doc *d, size_t pos)
+{
+    size_t line = buf_line_of(&d->buf, pos);
+    const char *text;
+    get_line(d, line, &text);
+    const char *p = text, *end = text + (pos - buf_line_start(&d->buf, line));
+    int col = 0;
+    while (p < end)
+        col = advance_col(col, utf8_next(&p, end));
+    return col;
+}
+
+/* Byte position of the character at display column col on line (clamped to the line end). */
+static size_t pos_at_col(Doc *d, size_t line, int col)
+{
+    const char *text;
+    size_t len = get_line(d, line, &text);
+    const char *p = text, *end = text + len;
+    int c = 0;
+    while (p < end) {
+        const char *here = p;
+        int next = advance_col(c, utf8_next(&p, end));
+        if (next > col)
+            return buf_line_start(&d->buf, line) + (size_t)(here - text);
+        c = next;
+    }
+    return buf_line_start(&d->buf, line) + len;
+}
+
+static size_t next_char(Doc *d, size_t pos)
+{
+    size_t len = buf_len(&d->buf);
+    if (pos >= len)
+        return len;
+    pos++;
+    while (pos < len && ((unsigned char)buf_at(&d->buf, pos) & 0xC0) == 0x80)
+        pos++;
+    return pos;
+}
+
+static size_t prev_char(Doc *d, size_t pos)
+{
+    if (pos == 0)
+        return 0;
+    pos--;
+    while (pos > 0 && ((unsigned char)buf_at(&d->buf, pos) & 0xC0) == 0x80)
+        pos--;
+    return pos;
+}
+
+/* 0 = space, 1 = word (letters, digits, _, non-ASCII), 2 = punctuation, 3 = newline */
+static int char_class(char c)
+{
+    unsigned char u = (unsigned char)c;
+    if (c == ' ' || c == '\t')
+        return 0;
+    if (c == '\n')
+        return 3;
+    if (isalnum(u) || c == '_' || u >= 0x80)
+        return 1;
+    return 2;
+}
+
+static size_t word_right(Doc *d, size_t pos)
+{
+    size_t len = buf_len(&d->buf);
+    if (pos < len && buf_at(&d->buf, pos) == '\n')
+        return pos + 1;
+    while (pos < len && char_class(buf_at(&d->buf, pos)) == 0)
+        pos++;
+    if (pos < len) {
+        int cls = char_class(buf_at(&d->buf, pos));
+        if (cls != 3)
+            while (pos < len && char_class(buf_at(&d->buf, pos)) == cls)
+                pos++;
+    }
+    return pos;
+}
+
+static size_t word_left(Doc *d, size_t pos)
+{
+    if (pos > 0 && buf_at(&d->buf, pos - 1) == '\n')
+        return pos - 1;
+    while (pos > 0 && char_class(buf_at(&d->buf, pos - 1)) == 0)
+        pos--;
+    if (pos > 0) {
+        int cls = char_class(buf_at(&d->buf, pos - 1));
+        if (cls != 3)
+            while (pos > 0 && char_class(buf_at(&d->buf, pos - 1)) == cls)
+                pos--;
+    }
+    return pos;
+}
+
+/* The word (letters/digits/_) around pos, if any. */
+static bool word_at(Doc *d, size_t pos, size_t *start, size_t *end)
+{
+    size_t len = buf_len(&d->buf), s = pos, e = pos;
+    while (s > 0 && char_class(buf_at(&d->buf, s - 1)) == 1)
+        s--;
+    while (e < len && char_class(buf_at(&d->buf, e)) == 1)
+        e++;
+    *start = s;
+    *end = e;
+    return e > s;
+}
+
+/* End of the leading whitespace of line. */
+static size_t indent_end(Doc *d, size_t line)
+{
+    size_t p = buf_line_start(&d->buf, line), end = buf_line_end(&d->buf, line);
+    while (p < end && (buf_at(&d->buf, p) == ' ' || buf_at(&d->buf, p) == '\t'))
+        p++;
+    return p;
+}
+
+/* ---- cursors -------------------------------------------------------------------------- */
+
+static size_t cur_min(const Cur *c)
+{
+    return c->head < c->anchor ? c->head : c->anchor;
+}
+
+static size_t cur_max(const Cur *c)
+{
+    return c->head > c->anchor ? c->head : c->anchor;
+}
+
+static bool cur_empty(const Cur *c)
+{
+    return c->head == c->anchor;
+}
+
+static Cur *primary(Tab *t)
+{
+    for (int i = 0; i < t->ncurs; i++)
+        if (t->curs[i].primary)
+            return &t->curs[i];
+    t->curs[t->ncurs - 1].primary = true;
+    return &t->curs[t->ncurs - 1];
+}
+
+static bool reserve_curs(Tab *t, int n)
+{
+    if (n <= t->curs_cap)
+        return true;
+    int cap = t->curs_cap ? t->curs_cap * 2 : 4;
+    while (cap < n)
+        cap *= 2;
+    Cur *c = realloc(t->curs, (size_t)cap * sizeof *c);
+    if (!c)
+        return false;
+    t->curs = c;
+    t->curs_cap = cap;
+    return true;
+}
+
+static void set_single(Tab *t, size_t anchor, size_t head)
+{
+    t->ncurs = 1;
+    t->curs[0] = (Cur){ .head = head, .anchor = anchor, .goal = col_of(tab_doc(t), head), .primary = true };
+    t->follow = true;
+}
+
+/* Adds a cursor and makes it the main one. */
+static void add_cur(Tab *t, size_t anchor, size_t head)
+{
+    if (!reserve_curs(t, t->ncurs + 1))
+        return;
+    for (int i = 0; i < t->ncurs; i++)
+        t->curs[i].primary = false;
+    t->curs[t->ncurs++] = (Cur){ .head = head, .anchor = anchor, .goal = col_of(tab_doc(t), head), .primary = true };
+    t->follow = true;
+}
+
+static int cmp_cur(const void *a, const void *b)
+{
+    size_t x = cur_min(a), y = cur_min(b);
+    return x < y ? -1 : x > y;
+}
+
+/* Sorts cursors and merges ones that overlap or sit on the same spot. */
+static void normalize(Tab *t)
+{
+    if (t->ncurs > 1)
+        qsort(t->curs, (size_t)t->ncurs, sizeof *t->curs, cmp_cur);
+    int w = 0;
+    for (int i = 0; i < t->ncurs; i++) {
+        Cur c = t->curs[i];
+        if (w > 0) {
+            Cur *p = &t->curs[w - 1];
+            bool same = cur_min(&c) == cur_min(p) && cur_max(&c) == cur_max(p);
+            if (cur_min(&c) < cur_max(p) || same) {
+                size_t lo = cur_min(p), hi = cur_max(&c) > cur_max(p) ? cur_max(&c) : cur_max(p);
+                bool forward = p->head >= p->anchor;
+                p->anchor = forward ? lo : hi;
+                p->head = forward ? hi : lo;
+                p->primary |= c.primary;
+                continue;
+            }
+        }
+        t->curs[w++] = c;
+    }
+    t->ncurs = w;
+    primary(t);
+}
+
+static Sel *sels_of(Tab *t)
+{
+    Sel *s = malloc((size_t)t->ncurs * sizeof *s);
+    if (s)
+        for (int i = 0; i < t->ncurs; i++)
+            s[i] = (Sel){ t->curs[i].head, t->curs[i].anchor };
+    return s;
+}
+
+/* Puts back cursors saved by undo/redo; the last one becomes the main cursor. */
+static void restore_sels(Tab *t, const Sel *s, int n)
+{
+    if (n <= 0 || !s || !reserve_curs(t, n))
+        return;
+    Doc *d = tab_doc(t);
+    size_t len = buf_len(&d->buf);
+    for (int i = 0; i < n; i++) {
+        size_t h = s[i].head > len ? len : s[i].head, a = s[i].anchor > len ? len : s[i].anchor;
+        t->curs[i] = (Cur){ .head = h, .anchor = a, .goal = col_of(d, h), .primary = i == n - 1 };
+    }
+    t->ncurs = n;
+    normalize(t);
+    t->follow = true;
+}
+
+/* Every change to a document moves the cursors of all its views. */
+static size_t map_pos(size_t p, size_t pos, size_t ndel, size_t nins)
+{
+    if (p <= pos)
+        return p;
+    if (p >= pos + ndel)
+        return p - ndel + nins;
+    return pos;
+}
+
+static void on_doc_change(Doc *d, size_t pos, size_t ndel, size_t nins)
+{
+    for (int p = 0; p < MAX_PANES; p++)
+        for (int i = 0; i < A.panes[p].ntabs; i++) {
+            Tab *t = &A.panes[p].tabs[i];
+            if (A.docs[t->doc] != d)
+                continue;
+            for (int k = 0; k < t->ncurs; k++) {
+                t->curs[k].head = map_pos(t->curs[k].head, pos, ndel, nins);
+                t->curs[k].anchor = map_pos(t->curs[k].anchor, pos, ndel, nins);
+            }
+        }
+}
+
+/* ---- documents and tabs -------------------------------------------------------------- */
+
+static int find_doc(const char *path)
+{
+    for (int i = 0; i < MAX_DOCS; i++)
+        if (A.docs[i] && strcmp(A.docs[i]->path, path) == 0)
+            return i;
+    return -1;
+}
+
+static int open_doc(const char *path)
+{
+    int i = find_doc(path);
+    if (i >= 0)
+        return i;
+    for (i = 0; i < MAX_DOCS && A.docs[i]; i++)
+        ;
+    if (i == MAX_DOCS) {
+        error_box("cedit", "Too many open files.");
+        return -1;
+    }
+    char err[512];
+    Doc *d = doc_open(path, err, sizeof err);
+    if (!d) {
+        error_box("Cannot open file", err);
+        return -1;
+    }
+    A.docs[i] = d;
+    return i;
+}
+
+static int views_of(int doc)
+{
+    int n = 0;
+    for (int p = 0; p < MAX_PANES; p++)
+        for (int t = 0; t < A.panes[p].ntabs; t++)
+            if (A.panes[p].tabs[t].doc == doc)
+                n++;
+    return n;
+}
+
+static bool tab_init(Tab *t, int doc)
+{
+    memset(t, 0, sizeof *t);
+    t->doc = doc;
+    if (!reserve_curs(t, 1))
+        return false;
+    t->ncurs = 1;
+    t->curs[0] = (Cur){ .primary = true };
+    return true;
+}
+
+static bool tab_clone(Tab *dst, const Tab *src)
+{
+    *dst = *src;
+    dst->curs = NULL;
+    dst->curs_cap = 0;
+    if (!reserve_curs(dst, src->ncurs))
+        return false;
+    memcpy(dst->curs, src->curs, (size_t)src->ncurs * sizeof *src->curs);
+    return true;
+}
+
+/* Shows doc in pane: switches to its tab, or adds a new tab. */
+static void open_in_pane(int pane, int doc)
+{
+    Pane *p = &A.panes[pane];
+    for (int i = 0; i < p->ntabs; i++)
+        if (p->tabs[i].doc == doc) {
+            p->active = i;
+            return;
+        }
+    if (p->ntabs == MAX_TABS) {
+        error_box("cedit", "Too many tabs in this pane.");
+        return;
+    }
+    if (!tab_init(&p->tabs[p->ntabs], doc))
+        return;
+    p->active = p->ntabs++;
+}
+
+static bool save_doc(Doc *d)
+{
+    char err[512];
+    if (doc_save(d, err, sizeof err))
+        return true;
+    char msg[1024];
+    snprintf(msg, sizeof msg, "Could not save %s.\n\n%s\n\nThe file on disk was not changed.", d->path, err);
+    error_box("Save failed", msg);
+    return false;
+}
+
+/* Removes a tab; asks about unsaved changes if it's the document's last view.
+ * Returns false if the user cancelled. */
+static bool close_tab(int pane, int idx)
+{
+    Pane *p = &A.panes[pane];
+    int doc = p->tabs[idx].doc;
+    Doc *d = A.docs[doc];
+
+    if (d->modified && views_of(doc) == 1) {
+        char msg[600];
+        snprintf(msg, sizeof msg, "Save changes to %s?", d->name);
+        const char *buttons[] = { "Save", "Don't Save", "Cancel" };
+        int r = plat_message_box("Unsaved changes", msg, buttons, 3);
+        if (r == 0) {
+            if (!save_doc(d))
+                return false;
+        } else if (r != 1) {
+            return false;
+        }
+    }
+
+    free(p->tabs[idx].curs);
+    memmove(&p->tabs[idx], &p->tabs[idx + 1], (size_t)(p->ntabs - idx - 1) * sizeof p->tabs[0]);
+    p->ntabs--;
+    if (p->active >= p->ntabs)
+        p->active = p->ntabs > 0 ? p->ntabs - 1 : 0;
+    else if (p->active > idx)
+        p->active--;
+
+    if (views_of(doc) == 0) {
+        doc_close(d);
+        A.docs[doc] = NULL;
+    }
+    if (A.find.open && A.find.pane == pane && p->ntabs == 0)
+        A.find.open = false;
+    return true;
+}
+
+/* ---- editing ----------------------------------------------------------------------- */
+
+typedef struct {
+    size_t start, end;  /* range to replace */
+    const char *text;   /* replacement */
+    size_t n;
+    char *owned;        /* freed afterwards (if text was allocated) */
+} Edit;
+
+typedef void (*EditFn)(Tab *t, Cur *c, int index, Edit *e, void *ctx);
+
+/* Runs one edit per cursor as a single undo step. Edits are applied from the
+ * last cursor to the first so earlier positions stay valid. */
+static void apply_edits(Tab *t, int kind, EditFn fn, void *ctx)
+{
+    Doc *d = tab_doc(t);
+    normalize(t);
+    int n = t->ncurs;
+    Edit *e = calloc((size_t)n, sizeof *e);
+    Sel *before = sels_of(t);
+    if (!e || !before) {
+        free(e);
+        free(before);
+        return;
+    }
+    for (int i = 0; i < n; i++)
+        fn(t, &t->curs[i], i, &e[i], ctx);
+
+    doc_begin(d, kind, before, n, plat_ticks_ms());
+    size_t limit = SIZE_MAX;
+    for (int i = n - 1; i >= 0; i--) {
+        size_t s = e[i].start, en = e[i].end;
+        if (en > limit)
+            en = limit; /* two cursors' ranges overlap: don't delete twice */
+        if (s > en)
+            s = en;
+        if (!doc_replace(d, s, en - s, e[i].text, e[i].n))
+            error_box("cedit", "Out of memory: the edit could not be completed.");
+        Cur *c = &t->curs[i];
+        c->head = c->anchor = s + e[i].n;
+        limit = s;
+        free(e[i].owned);
+    }
+    free(e);
+    free(before);
+
+    for (int i = 0; i < t->ncurs; i++)
+        t->curs[i].goal = col_of(d, t->curs[i].head);
+    normalize(t);
+    Sel *after = sels_of(t);
+    doc_end(d, after, after ? t->ncurs : 0);
+    free(after);
+    t->follow = true;
+    A.blink_epoch = plat_ticks_ms();
+}
+
+/* typing */
+typedef struct {
+    const char *s;
+    size_t n;
+} TypeCtx;
+
+static void type_fn(Tab *t, Cur *c, int i, Edit *e, void *ctx)
+{
+    (void)i;
+    const TypeCtx *tc = ctx;
+    Doc *d = tab_doc(t);
+    e->start = cur_min(c);
+    e->end = cur_max(c);
+    e->text = tc->s;
+    e->n = tc->n;
+    if (A.overwrite && cur_empty(c)) {
+        /* replace as many characters as are typed, but never the line break */
+        size_t line_end = buf_line_end(&d->buf, buf_line_of(&d->buf, c->head));
+        const char *p = tc->s, *end = tc->s + tc->n;
+        while (p < end && e->end < line_end) {
+            utf8_next(&p, end);
+            e->end = next_char(d, e->end);
+        }
+    }
+}
+
+static void type_text(Tab *t, const char *s, size_t n)
+{
+    bool word = n > 0;
+    for (size_t i = 0; i < n; i++)
+        if (s[i] == ' ' || s[i] == '\t' || s[i] == '\n')
+            word = false;
+    TypeCtx tc = { s, n };
+    apply_edits(t, word ? EDIT_TYPE : EDIT_OTHER, type_fn, &tc);
+}
+
+/* Backspace / Delete, by character or word */
+typedef struct {
+    bool forward, word;
+} DelCtx;
+
+static void del_fn(Tab *t, Cur *c, int i, Edit *e, void *ctx)
+{
+    (void)i;
+    const DelCtx *dc = ctx;
+    Doc *d = tab_doc(t);
+    e->start = cur_min(c);
+    e->end = cur_max(c);
+    if (!cur_empty(c))
+        return;
+    if (dc->forward)
+        e->end = dc->word ? word_right(d, c->head) : next_char(d, c->head);
+    else
+        e->start = dc->word ? word_left(d, c->head) : prev_char(d, c->head);
+}
+
+static void delete_chars(Tab *t, bool forward, bool word)
+{
+    bool any_sel = false;
+    for (int i = 0; i < t->ncurs; i++)
+        any_sel |= !cur_empty(&t->curs[i]);
+    DelCtx dc = { forward, word };
+    apply_edits(t, any_sel || word ? EDIT_OTHER : EDIT_DELETE, del_fn, &dc);
+}
+
+/* Enter: new line that keeps the current line's indentation */
+static void enter_fn(Tab *t, Cur *c, int i, Edit *e, void *ctx)
+{
+    (void)i;
+    (void)ctx;
+    Doc *d = tab_doc(t);
+    e->start = cur_min(c);
+    e->end = cur_max(c);
+    size_t line = buf_line_of(&d->buf, e->start);
+    size_t start = buf_line_start(&d->buf, line);
+    size_t ind = indent_end(d, line);
+    if (ind > e->start)
+        ind = e->start;
+    size_t n = ind - start;
+    e->owned = malloc(n + 1);
+    if (!e->owned)
+        return;
+    e->owned[0] = '\n';
+    buf_copy(&d->buf, start, n, e->owned + 1);
+    e->text = e->owned;
+    e->n = n + 1;
+}
+
+/* Tab: a tab character or spaces to the next tab stop, following the file */
+static void tab_fn(Tab *t, Cur *c, int i, Edit *e, void *ctx)
+{
+    (void)i;
+    (void)ctx;
+    Doc *d = tab_doc(t);
+    e->start = cur_min(c);
+    e->end = cur_max(c);
+    if (d->indent_tabs) {
+        e->text = "\t";
+        e->n = 1;
+    } else {
+        e->text = "        ";
+        e->n = (size_t)(TAB_WIDTH - col_of(d, e->start) % TAB_WIDTH);
+    }
+}
+
+/* Cut: delete selections, or whole lines for empty cursors */
+static void cut_fn(Tab *t, Cur *c, int i, Edit *e, void *ctx)
+{
+    (void)i;
+    bool any_sel = *(bool *)ctx;
+    Doc *d = tab_doc(t);
+    e->start = cur_min(c);
+    e->end = cur_max(c);
+    if (!any_sel) {
+        size_t line = buf_line_of(&d->buf, c->head);
+        e->start = buf_line_start(&d->buf, line);
+        e->end = line + 1 < buf_line_count(&d->buf) ? buf_line_start(&d->buf, line + 1)
+                                                     : buf_len(&d->buf);
+    }
+}
+
+/* Paste: the whole clipboard at every cursor, or one line per cursor when the
+ * clipboard has exactly as many lines as there are cursors */
+typedef struct {
+    const char *text;
+    size_t n;
+    const char **parts;
+    size_t *plen;
+    bool at_line_start; /* a whole-line copy: paste above the cursor's line */
+} PasteCtx;
+
+static void paste_fn(Tab *t, Cur *c, int i, Edit *e, void *ctx)
+{
+    const PasteCtx *pc = ctx;
+    e->start = cur_min(c);
+    e->end = cur_max(c);
+    if (pc->at_line_start) {
+        Doc *d = tab_doc(t);
+        e->start = e->end = buf_line_start(&d->buf, buf_line_of(&d->buf, c->head));
+    }
+    if (pc->parts) {
+        e->text = pc->parts[i];
+        e->n = pc->plen[i];
+    } else {
+        e->text = pc->text;
+        e->n = pc->n;
+    }
+}
+
+static void copy_selection(Tab *t, bool cut)
+{
+    Doc *d = tab_doc(t);
+    normalize(t);
+    bool any_sel = false;
+    for (int i = 0; i < t->ncurs; i++)
+        any_sel |= !cur_empty(&t->curs[i]);
+
+    /* with nothing selected, copy/cut works on whole lines */
+    size_t total = 0;
+    for (int i = 0; i < t->ncurs; i++) {
+        Cur *c = &t->curs[i];
+        if (any_sel)
+            total += cur_max(c) - cur_min(c) + 1;
+        else {
+            size_t line = buf_line_of(&d->buf, c->head);
+            total += buf_line_end(&d->buf, line) - buf_line_start(&d->buf, line) + 1;
+        }
+    }
+    char *out = malloc(total + 1);
+    if (!out)
+        return;
+    size_t n = 0;
+    size_t last_line = SIZE_MAX;
+    for (int i = 0; i < t->ncurs; i++) {
+        Cur *c = &t->curs[i];
+        if (any_sel) {
+            if (cur_empty(c))
+                continue;
+            if (n > 0)
+                out[n++] = '\n';
+            buf_copy(&d->buf, cur_min(c), cur_max(c) - cur_min(c), out + n);
+            n += cur_max(c) - cur_min(c);
+        } else {
+            size_t line = buf_line_of(&d->buf, c->head);
+            if (line == last_line)
+                continue;
+            last_line = line;
+            size_t s = buf_line_start(&d->buf, line), e = buf_line_end(&d->buf, line);
+            buf_copy(&d->buf, s, e - s, out + n);
+            n += e - s;
+            out[n++] = '\n';
+        }
+    }
+    out[n] = '\0';
+    plat_set_clipboard(out);
+    free(A.line_clip);
+    A.line_clip = any_sel ? NULL : out;
+    if (any_sel)
+        free(out);
+
+    if (cut)
+        apply_edits(t, EDIT_OTHER, cut_fn, &any_sel);
+}
+
+static void paste(Tab *t)
+{
+    char *clip = plat_get_clipboard();
+    if (!clip)
+        return;
+    /* Windows clipboards use CRLF; the editor works with LF */
+    size_t w = 0;
+    for (size_t r = 0; clip[r]; r++)
+        if (!(clip[r] == '\r' && clip[r + 1] == '\n'))
+            clip[w++] = clip[r];
+    clip[w] = '\0';
+
+    normalize(t);
+    PasteCtx pc = { clip, w, NULL, NULL, false };
+    bool all_empty = true;
+    for (int i = 0; i < t->ncurs; i++)
+        all_empty &= cur_empty(&t->curs[i]);
+    pc.at_line_start = all_empty && A.line_clip && strcmp(A.line_clip, clip) == 0;
+    int nlines = 1;
+    for (size_t i = 0; i < w; i++)
+        if (clip[i] == '\n' && i + 1 < w)
+            nlines++;
+    if (t->ncurs > 1 && nlines == t->ncurs && !pc.at_line_start) {
+        pc.parts = malloc((size_t)nlines * sizeof *pc.parts);
+        pc.plen = malloc((size_t)nlines * sizeof *pc.plen);
+        if (pc.parts && pc.plen) {
+            const char *s = clip;
+            for (int i = 0; i < nlines; i++) {
+                const char *nl = strchr(s, '\n');
+                size_t len = nl ? (size_t)(nl - s) : strlen(s);
+                pc.parts[i] = s;
+                pc.plen[i] = len;
+                s = nl ? nl + 1 : s + len;
+            }
+        } else {
+            free(pc.parts);
+            free(pc.plen);
+            pc.parts = NULL;
+            pc.plen = NULL;
+        }
+    }
+    apply_edits(t, EDIT_OTHER, paste_fn, &pc);
+    free(pc.parts);
+    free(pc.plen);
+    free(clip);
+}
+
+static void undo_redo(Tab *t, bool redo)
+{
+    Doc *d = tab_doc(t);
+    const Sel *s;
+    int n;
+    if (redo ? doc_redo(d, &s, &n) : doc_undo(d, &s, &n)) {
+        if (n > 0)
+            restore_sels(t, s, n);
+        else
+            normalize(t);
+        t->follow = true;
+    }
+}
+
+/* Ctrl+D: select the word under the cursor, then add the next occurrence. */
+static void select_next_occurrence(Tab *t)
+{
+    Doc *d = tab_doc(t);
+    Cur *p = primary(t);
+    if (cur_empty(p)) {
+        size_t s, e;
+        if (word_at(d, p->head, &s, &e)) {
+            p->anchor = s;
+            p->head = e;
+            p->goal = col_of(d, e);
+            t->follow = true;
+        }
+        return;
+    }
+    size_t n = cur_max(p) - cur_min(p);
+    char *needle = doc_text(d, cur_min(p), n);
+    size_t found;
+    if (needle && doc_find(d, needle, n, cur_max(p), true, false, &found)) {
+        bool taken = false;
+        for (int i = 0; i < t->ncurs; i++)
+            taken |= cur_min(&t->curs[i]) == found;
+        if (!taken) {
+            add_cur(t, found, found + n);
+            normalize(t);
+        }
+    }
+    free(needle);
+}
+
+/* Ctrl+Alt+Up/Down: a new cursor on the line above the first / below the last cursor. */
+static void add_cursor_vertical(Tab *t, bool down)
+{
+    Doc *d = tab_doc(t);
+    normalize(t);
+    Cur *edge = down ? &t->curs[t->ncurs - 1] : &t->curs[0];
+    size_t line = buf_line_of(&d->buf, edge->head);
+    if (down ? line + 1 >= buf_line_count(&d->buf) : line == 0)
+        return;
+    int goal = primary(t)->goal;
+    size_t pos = pos_at_col(d, down ? line + 1 : line - 1, goal);
+    add_cur(t, pos, pos);
+    primary(t)->goal = goal;
+    normalize(t);
+}
+
+/* ---- find --------------------------------------------------------------------------- */
+
+/* Smart case: case-insensitive unless the search text has a capital letter. */
+static bool find_icase(void)
+{
+    for (int i = 0; i < A.find.len; i++)
+        if (isupper((unsigned char)A.find.text[i]))
+            return false;
+    return true;
+}
+
+static void select_match(Tab *t, size_t at)
+{
+    set_single(t, at, at + (size_t)A.find.len);
+}
+
+/* Incremental search while typing: first match from where the search started. */
+static void find_update(void)
+{
+    Pane *p = &A.panes[A.find.pane];
+    if (!p->ntabs || A.find.len == 0)
+        return;
+    Tab *t = &p->tabs[p->active];
+    size_t at;
+    if (doc_find(tab_doc(t), A.find.text, (size_t)A.find.len, A.find.origin, true, find_icase(), &at))
+        select_match(t, at);
+}
+
+static void find_next(bool forward)
+{
+    Tab *t = focused_tab();
+    if (!t || A.find.len == 0)
+        return;
+    Cur *c = primary(t);
+    size_t at;
+    if (doc_find(tab_doc(t), A.find.text, (size_t)A.find.len, forward ? cur_max(c) : cur_min(c),
+                 forward, find_icase(), &at)) {
+        select_match(t, at);
+        A.find.origin = at;
+    }
+}
+
+static void open_find(void)
+{
+    Tab *t = focused_tab();
+    if (!t)
+        return;
+    Doc *d = tab_doc(t);
+    Cur *c = primary(t);
+    /* start with the selected text (one line), else keep the last search */
+    size_t n = cur_max(c) - cur_min(c);
+    if (n > 0 && n <= FIND_MAX) {
+        char *s = doc_text(d, cur_min(c), n);
+        if (s && !strchr(s, '\n')) {
+            memcpy(A.find.text, s, n + 1);
+            A.find.len = (int)n;
+        }
+        free(s);
+    }
+    A.find.open = true;
+    A.find.focused = true;
+    A.find.fresh = true;
+    A.find.pane = A.focus;
+    A.find.origin = cur_min(c);
+}
+
+static void find_type(const char *s)
+{
+    if (A.find.fresh) {
+        A.find.len = 0;
+        A.find.fresh = false;
+    }
+    size_t n = strlen(s);
+    for (size_t i = 0; i < n && A.find.len < FIND_MAX; i++)
+        if (s[i] != '\n' && s[i] != '\r')
+            A.find.text[A.find.len++] = s[i];
+    A.find.text[A.find.len] = '\0';
+    find_update();
+}
+
+static void find_backspace(void)
+{
+    A.find.fresh = false;
+    if (A.find.len == 0)
+        return;
+    int n = A.find.len - 1;
+    while (n > 0 && ((unsigned char)A.find.text[n] & 0xC0) == 0x80)
+        n--;
+    A.find.len = n;
+    A.find.text[n] = '\0';
+    find_update();
+}
+
+/* Counts matches and which one the main cursor is on (for "3 of 17"). */
+static void find_count(Doc *d, size_t sel_start, int *index, int *total)
+{
+    *index = 0;
+    *total = 0;
+    size_t len = buf_len(&d->buf), n = (size_t)A.find.len;
+    if (n == 0 || n > len)
+        return;
+    const char *text = buf_contiguous(&d->buf);
+    bool icase = find_icase();
+    for (size_t i = 0; i + n <= len && *total < 99999; i++) {
+        bool m = true;
+        for (size_t k = 0; k < n && m; k++)
+            m = icase ? tolower((unsigned char)text[i + k]) == tolower((unsigned char)A.find.text[k])
+                      : text[i + k] == A.find.text[k];
+        if (m) {
+            (*total)++;
+            if (i == sel_start)
+                *index = *total;
+            i += n - 1;
+        }
+    }
+}
+
+/* ---- init / settings ------------------------------------------------------------------ */
+
+bool app_init(const char *root, int nfiles, char **files)
+{
+    memset(&A, 0, sizeof A);
+    A.theme = &theme_classic;
+    A.sidebar = true;
+    A.line_numbers = false;
+    A.split_frac = 0.5f;
+    A.win_focused = true;
+    A.blink_epoch = plat_ticks_ms();
+    doc_set_change_hook(on_doc_change);
+
+    A.root = plat_full_path(root); /* "." shows as the folder's real name */
+    if (!A.root)
+        A.root = dup_str(root);
+    if (!A.root)
+        return false;
+    /* drop trailing separators ("C:\proj\" -> "C:\proj"), but keep "/" and "C:\" */
+    size_t rl = strlen(A.root);
+    while (rl > 1 && (A.root[rl - 1] == '/' || A.root[rl - 1] == '\\') &&
+           !(rl == 3 && A.root[1] == ':'))
+        A.root[--rl] = '\0';
+    if (!explorer_init(A.root))
+        return false;
+
+    for (int i = 0; i < nfiles; i++) {
+        int doc = open_doc(files[i]);
+        if (doc >= 0)
+            open_in_pane(0, doc);
+    }
+    A.panes[0].active = 0;
+    A.focus = 0;
+
+    char title[256];
+    snprintf(title, sizeof title, "cedit - %s", explorer_row(0).name);
+    plat_set_title(title);
+    return true;
+}
+
+void app_shutdown(void)
+{
+    for (int p = 0; p < MAX_PANES; p++)
+        for (int i = 0; i < A.panes[p].ntabs; i++)
+            free(A.panes[p].tabs[i].curs);
+    for (int i = 0; i < MAX_DOCS; i++)
+        doc_close(A.docs[i]);
+    explorer_free();
+    free(A.root);
+    free(A.line);
+    free(A.roles);
+    free(A.marks);
+    free(A.line_clip);
+    memset(&A, 0, sizeof A);
+}
+
+void app_apply_settings(const Settings *s)
+{
+    if (strcmp(s->theme, theme_phosphor.name) == 0)
+        A.theme = &theme_phosphor;
+    else if (strcmp(s->theme, theme_classic.name) == 0)
+        A.theme = &theme_classic;
+    if (s->line_numbers >= 0)
+        A.line_numbers = s->line_numbers != 0;
+    if (s->sidebar_w > 0)
+        A.side_w = s->sidebar_w;
+}
+
+void app_store_settings(Settings *s)
+{
+    snprintf(s->theme, sizeof s->theme, "%s", A.theme->name);
+    s->line_numbers = A.line_numbers ? 1 : 0;
+    s->sidebar_w = A.side_w;
+}
+
+uint32_t app_clear_color(void)
+{
+    return A.theme->bg;
+}
+
+/* ---- drawing ---------------------------------------------------------------------------- */
+
+static uint32_t role_color(int role)
+{
+    const Theme *t = A.theme;
+    switch (role) {
+    case SYN_KEYWORD: return t->keyword;
+    case SYN_COMMENT: return t->comment;
+    case SYN_STRING:  return t->string;
+    case SYN_NUMBER:  return t->number;
+    case SYN_PREPROC: return t->preproc;
+    default:          return t->text;
+    }
+}
+
+static bool ensure_line_scratch(size_t len)
+{
+    if (len <= A.roles_cap)
+        return true;
+    size_t cap = A.roles_cap ? A.roles_cap : 256;
+    while (cap < len)
+        cap *= 2;
+    uint8_t *r = realloc(A.roles, cap);
+    if (r)
+        A.roles = r;
+    uint8_t *m = realloc(A.marks, cap);
+    if (m)
+        A.marks = m;
+    if (!r || !m)
+        return false;
+    A.roles_cap = cap;
+    return true;
+}
+
+/* Draws one line of text starting at display column `left`, w columns wide.
+ * marks: per byte MARK_SEL / MARK_MATCH; eol_sel: the line break is selected. */
+static void draw_line(Screen *s, int x, int y, int w, int left, const char *line, size_t len,
+                      const uint8_t *roles, const uint8_t *marks, bool eol_sel)
+{
+    const Theme *t = A.theme;
+    const char *p = line, *end = line + len;
+    int col = 0;
+    while (p < end && col < left + w) {
+        size_t off = (size_t)(p - line);
+        int role = roles ? roles[off] : SYN_TEXT;
+        int mark = marks ? marks[off] : 0;
+        uint32_t cp = utf8_next(&p, end);
+        uint32_t fg = role_color(role), bg = t->bg;
+        if (mark & MARK_SEL) {
+            fg = t->sel_fg;
+            bg = t->sel_bg;
+        } else if (mark & MARK_MATCH) {
+            fg = t->match_fg;
+            bg = t->match_bg;
+        }
+        uint8_t attr = (role == SYN_KEYWORD && t->bold_keywords) ? ATTR_BOLD : 0;
+        int next = advance_col(col, cp);
+        if (cp == '\t')
+            cp = ' ';
+        for (int c = col; c < next; c++)
+            if (c >= left && c < left + w)
+                screen_put(s, x + c - left, y, c == col ? cp : ' ', fg, bg, attr);
+        col = next;
+    }
+    if (eol_sel && col >= left && col < left + w)
+        screen_put(s, x + col - left, y, ' ', t->sel_fg, t->sel_bg, 0);
+}
+
+static void draw_sidebar(Screen *s)
+{
+    const Theme *t = A.theme;
+    Rect r = A.side_rect;
+    bool focused = A.focus < 0;
+
+    screen_fill(s, r.x, r.y, r.w, r.h, ' ', t->side_file, t->side_bg);
+    ui_frame(s, r, focused, focused ? t->frame_active : t->frame_inactive, t->side_bg);
+    screen_text(s, r.x + 2, r.y, r.w - 4, " EXPLORER ",
+                focused ? t->tab_active : t->tab_inactive, t->side_bg, 0);
+
+    int ih = r.h - 2, iw = r.w - 2;
+    int total = explorer_count();
+    if (ih < 1 || iw < 1)
+        return;
+
+    A.side_sel = clampi(A.side_sel, 0, total - 1);
+    if (A.side_follow) {
+        if (A.side_sel < A.side_top)
+            A.side_top = A.side_sel;
+        if (A.side_sel >= A.side_top + ih)
+            A.side_top = A.side_sel - ih + 1;
+        A.side_follow = false;
+    }
+    A.side_top = clampi(A.side_top, 0, total - ih);
+
+    for (int i = A.side_top; i < total && i < A.side_top + ih; i++) {
+        ExpRow e = explorer_row(i);
+        int y = r.y + 1 + (i - A.side_top);
+        bool sel = focused && i == A.side_sel;
+        uint32_t bg = sel ? t->side_sel_bg : t->side_bg;
+        uint32_t fg = sel ? t->side_sel_fg : e.is_dir ? t->side_dir : t->side_file;
+        if (sel)
+            screen_fill(s, r.x + 1, y, iw, 1, ' ', fg, bg);
+
+        int x = r.x + 2 + e.depth * 2;
+        int room = r.x + r.w - 1 - (x + 2);
+        if (e.is_dir)
+            screen_put(s, x, y, e.expanded ? CH_DOWN : CH_RIGHT, fg, bg, 0);
+        if (room > 0)
+            screen_text(s, x + 2, y, room, e.name, fg, bg, 0);
+    }
+
+    if (focused && total > ih)
+        ui_vscroll(s, r.x + r.w - 1, r.y + 1, ih, A.side_top, ih, total, t);
+}
+
+static void draw_tabs(Screen *s, Pane *p)
+{
+    const Theme *t = A.theme;
+    Rect r = p->rect;
+    int x = r.x + 2, xmax = r.x + r.w - 2;
+    for (int i = 0; i < p->ntabs; i++) {
+        const Doc *d = A.docs[p->tabs[i].doc];
+        bool act = i == p->active;
+        char label[512];
+        snprintf(label, sizeof label, act ? "[ %s%s ]" : "  %s%s  ", d->name, d->modified ? "*" : "");
+        int len = text_width(label);
+        if (i == 0 && x + len > xmax)
+            len = xmax - x; /* narrow pane: cut the first label rather than hide it */
+        if (len > 0 && x + len > xmax) {
+            if (x < xmax)
+                screen_put(s, x, r.y, CH_MORE, t->tab_inactive, t->bg, 0);
+            break;
+        }
+        screen_text(s, x, r.y, len, label, act ? t->tab_active : t->tab_inactive, t->bg, 0);
+        p->hits[p->nhits++] = (TabHit){ x, x + len };
+        x += len + 1;
+    }
+}
+
+/* Marks matches of the find text inside one line. */
+static void mark_matches(const char *line, size_t len, uint8_t *marks)
+{
+    size_t n = (size_t)A.find.len;
+    if (n == 0 || n > len)
+        return;
+    bool icase = find_icase();
+    for (size_t i = 0; i + n <= len; i++) {
+        bool m = true;
+        for (size_t k = 0; k < n && m; k++)
+            m = icase ? tolower((unsigned char)line[i + k]) == tolower((unsigned char)A.find.text[k])
+                      : line[i + k] == A.find.text[k];
+        if (m) {
+            for (size_t k = 0; k < n; k++)
+                marks[i + k] |= MARK_MATCH;
+            i += n - 1;
+        }
+    }
+}
+
+static void draw_find_box(Screen *s, Pane *p, Doc *d, Tab *tab, bool focused)
+{
+    const Theme *t = A.theme;
+    Rect r = p->rect;
+    int w = r.w - 4 < 44 ? r.w - 4 : 44;
+    if (w < 16 || r.h < 6)
+        return;
+    Rect box = { r.x + r.w - 2 - w, r.y + 1, w, 3 };
+    screen_fill(s, box.x, box.y, box.w, box.h, ' ', t->dialog_fg, t->dialog_bg);
+    ui_frame(s, box, true, t->dialog_fg, t->dialog_bg);
+    screen_text(s, box.x + 2, box.y, w - 4, " Find ", t->dialog_fg, t->dialog_bg, 0);
+
+    int index, total;
+    find_count(d, cur_min(primary(tab)), &index, &total);
+    char count[32];
+    if (A.find.len == 0)
+        count[0] = '\0';
+    else if (total == 0)
+        snprintf(count, sizeof count, "No results");
+    else if (index)
+        snprintf(count, sizeof count, "%d of %d", index, total);
+    else
+        snprintf(count, sizeof count, "%d found", total);
+    int clen = text_width(count);
+
+    /* the field shows the end of the text if it's too long */
+    int fx = box.x + 2, fw = w - 4 - clen - 1;
+    const char *shown = A.find.text;
+    int tw = text_width(shown);
+    while (tw > fw - 1 && *shown) {
+        const char *e = shown + strlen(shown);
+        utf8_next(&shown, e);
+        tw--;
+    }
+    uint32_t fbg = A.find.fresh ? t->sel_bg : t->dialog_bg;
+    uint32_t ffg = A.find.fresh ? t->sel_fg : t->dialog_fg;
+    screen_text(s, fx, box.y + 1, fw, shown, ffg, fbg, 0);
+    screen_text(s, box.x + w - 2 - clen, box.y + 1, clen, count, t->dialog_fg, t->dialog_bg, 0);
+
+    if (focused && A.find.focused) {
+        uint64_t since = plat_ticks_ms() - A.blink_epoch;
+        s->cursor_visible = !A.win_focused || (since / BLINK_MS) % 2 == 0;
+        s->cursor_block = false;
+        s->cursor_x = fx + tw;
+        s->cursor_y = box.y + 1;
+    }
+}
+
+static void draw_pane(Screen *s, int pi, bool focused)
+{
+    const Theme *t = A.theme;
+    Pane *p = &A.panes[pi];
+    Rect r = p->rect;
+
+    ui_frame(s, r, focused, focused ? t->frame_active : t->frame_inactive, t->bg);
+    p->nhits = 0;
+
+    int bx = r.x + 1, by = r.y + 1, bw = r.w - 2, bh = r.h - 2;
+    p->body_h = bh;
+    p->text_x = bx;
+    p->text_y = by;
+    p->text_w = bw;
+    if (bw < 1 || bh < 1)
+        return;
+
+    if (p->ntabs == 0) {
+        static const char *msg[] = { "No file open", "", "Ctrl+E  explorer", "Enter   open file" };
+        for (int i = 0; i < 4; i++) {
+            int len = text_width(msg[i]);
+            screen_text(s, bx + (bw - (i ? 17 : len)) / 2, by + bh / 2 - 2 + i, bw, msg[i],
+                        i ? t->comment : t->text, t->bg, 0);
+        }
+        return;
+    }
+
+    draw_tabs(s, p);
+
+    Tab *tab = &p->tabs[p->active];
+    Doc *d = tab_doc(tab);
+    size_t nlines = buf_line_count(&d->buf);
+    Cur *pc = primary(tab);
+
+    int gw = 0;
+    if (A.line_numbers) {
+        int digits = 1;
+        for (size_t n = nlines; n >= 10; n /= 10)
+            digits++;
+        gw = (digits < 3 ? 3 : digits) + 1;
+        if (gw >= bw)
+            gw = 0;
+    }
+    int tw = bw - gw;
+    p->text_x = bx + gw;
+    p->text_w = tw;
+
+    /* scroll so the main cursor is visible, but only after it moved: the wheel
+     * can scroll the view away from the cursor */
+    size_t cline = buf_line_of(&d->buf, pc->head);
+    int ccol = col_of(d, pc->head);
+    if (tab->follow) {
+        if (cline < tab->top)
+            tab->top = cline;
+        if (cline >= tab->top + (size_t)bh)
+            tab->top = cline - (size_t)bh + 1;
+        if (ccol < tab->left)
+            tab->left = ccol;
+        if (ccol >= tab->left + tw)
+            tab->left = ccol - tw + 1;
+        tab->follow = false;
+    }
+    if (tab->top >= nlines)
+        tab->top = nlines - 1;
+    if (tab->left < 0)
+        tab->left = 0;
+
+    bool show_matches = A.find.open && A.find.pane == pi && A.find.len > 0;
+    SynState st = doc_syn_state(d, tab->top);
+    for (int row = 0; row < bh; row++) {
+        size_t li = tab->top + (size_t)row;
+        if (li >= nlines)
+            break;
+        if (gw) {
+            char num[32];
+            snprintf(num, sizeof num, "%*zu ", (gw - 1) & 15, (li + 1) % 100000000);
+            screen_text(s, bx, by + row, gw, num, t->gutter, t->bg, 0);
+        }
+        const char *text;
+        size_t len = get_line(d, li, &text);
+        size_t ls = buf_line_start(&d->buf, li), le = ls + len;
+        const uint8_t *roles = NULL, *marks = NULL;
+        bool eol_sel = false;
+        if (ensure_line_scratch(len + 1)) {
+            if (d->is_c) {
+                st = syntax_c_line(text, (int)len, st, A.roles);
+                roles = A.roles;
+            }
+            memset(A.marks, 0, len + 1);
+            for (int k = 0; k < tab->ncurs; k++) {
+                Cur *c = &tab->curs[k];
+                size_t a = cur_min(c), b = cur_max(c);
+                if (a == b || b <= ls || a > le)
+                    continue;
+                for (size_t i = (a > ls ? a : ls); i < (b < le ? b : le); i++)
+                    A.marks[i - ls] |= MARK_SEL;
+                if (b > le)
+                    eol_sel = true;
+            }
+            if (show_matches)
+                mark_matches(text, len, A.marks);
+            marks = A.marks;
+        }
+        draw_line(s, bx + gw, by + row, tw, tab->left, text, len, roles, marks, eol_sel);
+
+        /* extra cursors on this line */
+        if (focused && tab->ncurs > 1)
+            for (int k = 0; k < tab->ncurs; k++) {
+                Cur *c = &tab->curs[k];
+                if (c->primary || c->head < ls || c->head > le)
+                    continue;
+                int sx = col_of(d, c->head) - tab->left;
+                if (sx >= 0 && sx < tw) {
+                    Cell *cell = &s->cells[(by + row) * s->cols + p->text_x + sx];
+                    cell->attr |= ATTR_CURSOR;
+                }
+            }
+    }
+
+    if (focused)
+        ui_vscroll(s, r.x + r.w - 1, by, bh, (int)tab->top, bh, (int)nlines, t);
+
+    /* bottom border: modified marker + line:col on the left, file info on the right */
+    char info[64], kind[64];
+    if (tab->ncurs > 1)
+        snprintf(info, sizeof info, " %s%zu:%d  %d cursors ", d->modified ? "* " : "", cline + 1,
+                 ccol + 1, tab->ncurs);
+    else
+        snprintf(info, sizeof info, " %s%zu:%d ", d->modified ? "* " : "", cline + 1, ccol + 1);
+    int ilen = screen_text(s, r.x + 2, r.y + r.h - 1, r.w - 4, info, t->info, t->bg, 0);
+    snprintf(kind, sizeof kind, " %s%s%s  %s ", focused && A.overwrite ? "Ovr  " : "",
+             d->is_new ? "New  " : "", d->is_c ? "C" : "Text", d->crlf ? "CRLF" : "LF");
+    int klen = text_width(kind);
+    int kx = r.x + r.w - 2 - klen;
+    if (kx > r.x + 2 + ilen)
+        screen_text(s, kx, r.y + r.h - 1, klen, kind, t->info, t->bg, 0);
+
+    if (focused) {
+        int sx = ccol - tab->left, sy = (int)(cline - tab->top);
+        if (cline >= tab->top && sy < bh && sx >= 0 && sx < tw) {
+            /* blink while the window has focus; steady when it doesn't */
+            uint64_t since = plat_ticks_ms() - A.blink_epoch;
+            s->cursor_visible = !A.win_focused || (since / BLINK_MS) % 2 == 0;
+            s->cursor_block = A.overwrite;
+            s->cursor_x = p->text_x + sx;
+            s->cursor_y = by + sy;
+        }
+    }
+
+    if (A.find.open && A.find.pane == pi)
+        draw_find_box(s, p, d, tab, focused);
+}
+
+void app_draw(Screen *s)
+{
+    const Theme *t = A.theme;
+    screen_fill(s, 0, 0, s->cols, s->rows, ' ', t->text, t->bg);
+    s->cursor_visible = false;
+    A.cols = s->cols;
+    A.rows = s->rows;
+
+    int x = 0;
+    int sw = A.side_w ? A.side_w : clampi(s->cols / 5, SIDEBAR_MIN_W, SIDEBAR_MAX_W);
+    sw = clampi(sw, SIDEBAR_MIN_W, s->cols - 2 * MIN_PANE_COLS);
+    bool side = A.sidebar && s->cols >= sw + 2 * MIN_PANE_COLS;
+    if (side) {
+        A.side_rect = (Rect){ 0, 0, sw, s->rows };
+        x = sw;
+        draw_sidebar(s);
+    } else {
+        A.side_rect = (Rect){ 0, 0, 0, 0 };
+        if (A.focus < 0)
+            A.focus = A.last_pane;
+    }
+
+    Rect area = { x, 0, s->cols - x, s->rows };
+    A.area = area;
+    if (A.split == SPLIT_SIDE) {
+        int w0 = clampi((int)((float)area.w * A.split_frac + 0.5f), MIN_PANE_COLS,
+                        area.w - MIN_PANE_COLS);
+        A.panes[0].rect = (Rect){ area.x, area.y, w0, area.h };
+        A.panes[1].rect = (Rect){ area.x + w0, area.y, area.w - w0, area.h };
+    } else if (A.split == SPLIT_STACK) {
+        int h0 = clampi((int)((float)area.h * A.split_frac + 0.5f), MIN_PANE_ROWS,
+                        area.h - MIN_PANE_ROWS);
+        A.panes[0].rect = (Rect){ area.x, area.y, area.w, h0 };
+        A.panes[1].rect = (Rect){ area.x, area.y + h0, area.w, area.h - h0 };
+    } else {
+        A.panes[0].rect = area;
+    }
+
+    for (int i = 0; i < pane_count(); i++)
+        draw_pane(s, i, A.focus == i);
+}
+
+/* ---- workbench commands ------------------------------------------------------------------ */
+
+static void focus_pane(int i)
+{
+    if (i >= 0 && i < pane_count()) {
+        A.focus = i;
+        A.last_pane = i;
+    }
+}
+
+static void cycle_split(void)
+{
+    if (A.split == SPLIT_NONE) {
+        Pane *p0 = &A.panes[0], *p1 = &A.panes[1];
+        memset(p1, 0, sizeof *p1);
+        if (p0->ntabs > 0 && tab_clone(&p1->tabs[0], &p0->tabs[p0->active]))
+            p1->ntabs = 1;
+        A.split = SPLIT_SIDE;
+        focus_pane(1);
+    } else if (A.split == SPLIT_SIDE) {
+        A.split = SPLIT_STACK;
+    } else {
+        /* merge pane 2's tabs into pane 1 */
+        Pane *p0 = &A.panes[0], *p1 = &A.panes[1];
+        int keep = p0->active;
+        for (int i = 0; i < p1->ntabs; i++) {
+            bool shown = false;
+            for (int k = 0; k < p0->ntabs; k++)
+                shown |= p0->tabs[k].doc == p1->tabs[i].doc;
+            if (!shown && p0->ntabs < MAX_TABS)
+                p0->tabs[p0->ntabs++] = p1->tabs[i]; /* moves the cursor array too */
+            else
+                free(p1->tabs[i].curs);
+        }
+        p0->active = keep;
+        p1->ntabs = 0;
+        A.split = SPLIT_NONE;
+        if (A.find.open && A.find.pane == 1)
+            A.find.open = false;
+        if (A.focus > 0)
+            focus_pane(0);
+    }
+}
+
+static void explorer_activate(void)
+{
+    ExpRow e = explorer_row(A.side_sel);
+    if (!e.path)
+        return;
+    if (e.is_dir) {
+        explorer_set_expanded(A.side_sel, !e.expanded);
+        return;
+    }
+    int doc = open_doc(e.path);
+    if (doc < 0)
+        return;
+    if (A.last_pane >= pane_count())
+        A.last_pane = 0;
+    open_in_pane(A.last_pane, doc);
+    focus_pane(A.last_pane);
+}
+
+static void close_focused_tab(void)
+{
+    Pane *p = focused_pane();
+    if (p && p->ntabs > 0)
+        close_tab(A.focus, p->active);
+}
+
+/* Alt+Shift+arrows: move the border next to the focused panel. */
+static void resize_key(int key)
+{
+    int d = (key == KEY_LEFT || key == KEY_UP) ? -1 : 1;
+    if (key == KEY_LEFT || key == KEY_RIGHT) {
+        if (A.split == SPLIT_SIDE && A.focus >= 0 && A.area.w > 0) {
+            int w0 = clampi(A.panes[0].rect.w + d, MIN_PANE_COLS, A.area.w - MIN_PANE_COLS);
+            A.split_frac = (float)w0 / (float)A.area.w;
+        } else if (A.side_rect.w > 0) {
+            A.side_w = clampi(A.side_rect.w + d, SIDEBAR_MIN_W, A.cols - 2 * MIN_PANE_COLS);
+        }
+    } else if (A.split == SPLIT_STACK && A.area.h > 0) {
+        int h0 = clampi(A.panes[0].rect.h + d, MIN_PANE_ROWS, A.area.h - MIN_PANE_ROWS);
+        A.split_frac = (float)h0 / (float)A.area.h;
+    }
+}
+
+/* Asks about unsaved documents before quitting. Returns true if cedit may quit. */
+static bool confirm_quit(void)
+{
+    char names[1024] = "";
+    int count = 0;
+    for (int i = 0; i < MAX_DOCS; i++)
+        if (A.docs[i] && A.docs[i]->modified) {
+            count++;
+            if (strlen(names) + strlen(A.docs[i]->name) + 8 < sizeof names) {
+                strcat(names, "\n    ");
+                strcat(names, A.docs[i]->name);
+            }
+        }
+    if (count == 0)
+        return true;
+
+    char msg[1200];
+    snprintf(msg, sizeof msg, "%d file%s with unsaved changes:\n%s\n\nSave before closing?",
+             count, count == 1 ? " has" : "s have", names);
+    const char *buttons[] = { "Save All", "Don't Save", "Cancel" };
+    int r = plat_message_box("Unsaved changes", msg, buttons, 3);
+    if (r == 1)
+        return true;
+    if (r != 0)
+        return false;
+    for (int i = 0; i < MAX_DOCS; i++)
+        if (A.docs[i] && A.docs[i]->modified && !save_doc(A.docs[i]))
+            return false;
+    return true;
+}
+
+/* ---- keyboard --------------------------------------------------------------------------- */
+
+static void toggle_explorer_focus(void)
+{
+    if (A.focus < 0) {
+        focus_pane(A.last_pane);
+    } else {
+        A.sidebar = true;
+        A.focus = -1;
+        A.side_follow = true;
+    }
+}
+
+static bool handle_global_key(int key, unsigned mods)
+{
+    bool ctrl = mods & MOD_CTRL, shift = mods & MOD_SHIFT, alt = mods & MOD_ALT;
+    Tab *t = focused_tab();
+
+    if (alt && !ctrl && !shift && key == KEY_ENTER) {
+        plat_toggle_fullscreen();
+        return true;
+    }
+    if (alt && shift && !ctrl &&
+        (key == KEY_LEFT || key == KEY_RIGHT || key == KEY_UP || key == KEY_DOWN)) {
+        resize_key(key);
+        return true;
+    }
+    if (key == KEY_F3 && !ctrl && !alt) {
+        find_next(!shift);
+        return true;
+    }
+    if (!ctrl || alt) /* Ctrl+Alt is AltGr on many keyboards: that's typing, not a shortcut */
+        return false;
+
+    switch (key) {
+    case '=':
+    case '+':
+        render_set_step(render_step() + 1);
+        return true;
+    case '-':
+        render_set_step(render_step() - 1);
+        return true;
+    case '0':
+        render_set_step(render_default_step(plat_display_scale()));
+        return true;
+    case 't': /* temporary until the command palette (M5) */
+        A.theme = A.theme == &theme_classic ? &theme_phosphor : &theme_classic;
+        return true;
+    case 'l': /* temporary until the command palette (M5) */
+        if (!shift)
+            return false;
+        A.line_numbers = !A.line_numbers;
+        return true;
+    case 'b':
+        A.sidebar = !A.sidebar;
+        if (!A.sidebar && A.focus < 0)
+            focus_pane(A.last_pane);
+        return true;
+    case 'e':
+        toggle_explorer_focus();
+        return true;
+    case '1':
+        focus_pane(0);
+        return true;
+    case '2':
+        focus_pane(1);
+        return true;
+    case '\\':
+        cycle_split();
+        return true;
+    case 's':
+        if (t)
+            save_doc(tab_doc(t));
+        return true;
+    case 'w':
+        close_focused_tab();
+        return true;
+    case KEY_TAB: {
+        Pane *p = focused_pane();
+        if (p && p->ntabs > 0)
+            p->active = (p->active + (shift ? p->ntabs - 1 : 1)) % p->ntabs;
+        return true;
+    }
+    }
+
+    if (!t)
+        return false;
+    switch (key) {
+    case 'z':
+        undo_redo(t, shift);
+        return true;
+    case 'y':
+        undo_redo(t, true);
+        return true;
+    case 'c':
+        copy_selection(t, false);
+        return true;
+    case 'x':
+        copy_selection(t, true);
+        return true;
+    case 'v':
+        if (A.find.open && A.find.focused && A.find.pane == A.focus) {
+            char *clip = plat_get_clipboard();
+            if (clip)
+                find_type(clip);
+            free(clip);
+        } else {
+            paste(t);
+        }
+        return true;
+    case 'a':
+        set_single(t, 0, buf_len(&tab_doc(t)->buf));
+        return true;
+    case 'd':
+        select_next_occurrence(t);
+        return true;
+    case 'f':
+        open_find();
+        return true;
+    }
+    return false;
+}
+
+static void handle_explorer_key(int key)
+{
+    int page = A.side_rect.h > 3 ? A.side_rect.h - 3 : 1;
+    ExpRow e = explorer_row(A.side_sel);
+    switch (key) {
+    case KEY_UP:        A.side_sel--; break;
+    case KEY_DOWN:      A.side_sel++; break;
+    case KEY_PAGE_UP:   A.side_sel -= page; break;
+    case KEY_PAGE_DOWN: A.side_sel += page; break;
+    case KEY_HOME:      A.side_sel = 0; break;
+    case KEY_END:       A.side_sel = explorer_count() - 1; break;
+    case KEY_ENTER:     explorer_activate(); break;
+    case KEY_RIGHT:     /* open a folder, or step into it */
+        if (e.is_dir && !e.expanded)
+            explorer_set_expanded(A.side_sel, true);
+        else if (e.is_dir)
+            A.side_sel++;
+        break;
+    case KEY_LEFT:      /* close a folder, or go to the parent */
+        if (e.is_dir && e.expanded)
+            explorer_set_expanded(A.side_sel, false);
+        else if (explorer_parent(A.side_sel) >= 0)
+            A.side_sel = explorer_parent(A.side_sel);
+        break;
+    case KEY_F5:        explorer_refresh(); break;
+    case KEY_ESCAPE:    focus_pane(A.last_pane); break;
+    default: return;
+    }
+    A.side_follow = true;
+}
+
+/* Moves every cursor; with Shift the selections grow instead. */
+static void move_cursors(Tab *t, int key, bool shift, bool ctrl, int page)
+{
+    Doc *d = tab_doc(t);
+    size_t len = buf_len(&d->buf), nlines = buf_line_count(&d->buf);
+    for (int i = 0; i < t->ncurs; i++) {
+        Cur *c = &t->curs[i];
+        size_t h = c->head, line = buf_line_of(&d->buf, h);
+        bool keep_goal = false;
+        bool collapse = !shift && !cur_empty(c);
+        switch (key) {
+        case KEY_LEFT:
+            h = collapse ? cur_min(c) : ctrl ? word_left(d, h) : prev_char(d, h);
+            break;
+        case KEY_RIGHT:
+            h = collapse ? cur_max(c) : ctrl ? word_right(d, h) : next_char(d, h);
+            break;
+        case KEY_UP:
+            h = line > 0 ? pos_at_col(d, line - 1, c->goal) : 0;
+            keep_goal = line > 0;
+            break;
+        case KEY_DOWN:
+            h = line + 1 < nlines ? pos_at_col(d, line + 1, c->goal) : len;
+            keep_goal = line + 1 < nlines;
+            break;
+        case KEY_PAGE_UP: {
+            size_t n = (size_t)page < line ? (size_t)page : line;
+            h = pos_at_col(d, line - n, c->goal);
+            keep_goal = true;
+            break;
+        }
+        case KEY_PAGE_DOWN: {
+            size_t n = line + (size_t)page < nlines ? (size_t)page : nlines - 1 - line;
+            h = pos_at_col(d, line + n, c->goal);
+            keep_goal = true;
+            break;
+        }
+        case KEY_HOME:
+            if (ctrl) {
+                h = 0;
+            } else {
+                /* smart Home: first non-blank character, then the real line start */
+                size_t ind = indent_end(d, line);
+                h = h == ind ? buf_line_start(&d->buf, line) : ind;
+            }
+            break;
+        case KEY_END:
+            h = ctrl ? len : buf_line_end(&d->buf, line);
+            break;
+        }
+        c->head = h;
+        if (!shift)
+            c->anchor = h;
+        if (!keep_goal)
+            c->goal = col_of(d, h);
+    }
+    normalize(t);
+    t->follow = true;
+}
+
+static void handle_editor_key(int key, unsigned mods)
+{
+    Tab *t = focused_tab();
+    if (!t)
+        return;
+    Doc *d = tab_doc(t);
+    Pane *p = focused_pane();
+    bool ctrl = mods & MOD_CTRL, shift = mods & MOD_SHIFT, alt = mods & MOD_ALT;
+    int page = p->body_h > 1 ? p->body_h - 1 : 1;
+
+    /* keys for the find field */
+    if (A.find.open && A.find.focused && A.find.pane == A.focus && !ctrl) {
+        switch (key) {
+        case KEY_ENTER:     find_next(!shift); return;
+        case KEY_BACKSPACE: find_backspace(); return;
+        case KEY_ESCAPE:    A.find.open = false; return;
+        default: break;
+        }
+    }
+
+    if (ctrl && alt && (key == KEY_UP || key == KEY_DOWN)) {
+        add_cursor_vertical(t, key == KEY_DOWN);
+        return;
+    }
+
+    switch (key) {
+    case KEY_LEFT:
+    case KEY_RIGHT:
+    case KEY_HOME:
+    case KEY_END:
+        move_cursors(t, key, shift, ctrl, page);
+        break;
+    case KEY_UP:
+    case KEY_DOWN:
+        if (ctrl) { /* scroll the view, leave the cursor */
+            size_t nlines = buf_line_count(&d->buf);
+            if (key == KEY_UP && t->top > 0)
+                t->top--;
+            if (key == KEY_DOWN && t->top + 1 < nlines)
+                t->top++;
+            break;
+        }
+        move_cursors(t, key, shift, false, page);
+        break;
+    case KEY_PAGE_UP:
+    case KEY_PAGE_DOWN: {
+        size_t line = buf_line_of(&d->buf, primary(t)->head);
+        size_t nlines = buf_line_count(&d->buf);
+        size_t n = key == KEY_PAGE_UP ? ((size_t)page < line ? (size_t)page : line)
+                                      : (line + (size_t)page < nlines ? (size_t)page : nlines - 1 - line);
+        if (key == KEY_PAGE_UP)
+            t->top = t->top > n ? t->top - n : 0;
+        else
+            t->top += n;
+        move_cursors(t, key, shift, false, page);
+        break;
+    }
+    case KEY_BACKSPACE:
+        delete_chars(t, false, ctrl);
+        break;
+    case KEY_DELETE:
+        delete_chars(t, true, ctrl);
+        break;
+    case KEY_ENTER:
+        if (!ctrl)
+            apply_edits(t, EDIT_OTHER, enter_fn, NULL);
+        break;
+    case KEY_TAB:
+        if (!ctrl)
+            apply_edits(t, EDIT_OTHER, tab_fn, NULL);
+        break;
+    case KEY_INSERT:
+        A.overwrite = !A.overwrite;
+        break;
+    case KEY_ESCAPE:
+        /* close find, then drop extra cursors, then drop the selection */
+        if (A.find.open && A.find.pane == A.focus) {
+            A.find.open = false;
+        } else if (t->ncurs > 1) {
+            Cur keep = *primary(t);
+            t->curs[0] = keep;
+            t->ncurs = 1;
+        } else {
+            t->curs[0].anchor = t->curs[0].head;
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+/* ---- mouse ------------------------------------------------------------------------------ */
+
+static void pixel_to_cell(int px, int py, int *cx, int *cy)
+{
+    int cw, ch;
+    render_cell_size(&cw, &ch);
+    *cx = px < 0 ? -1 : px / cw;
+    *cy = py < 0 ? -1 : py / ch;
+}
+
+static bool on_tab_label(const Pane *p, int cx)
+{
+    for (int k = 0; k < p->nhits; k++)
+        if (cx >= p->hits[k].x0 && cx < p->hits[k].x1)
+            return true;
+    return false;
+}
+
+/* Which draggable border is at cell (cx, cy)? Sets *off to the grab offset. */
+static int border_at(int cx, int cy, int *off)
+{
+    Rect sr = A.side_rect;
+    if (sr.w > 0) {
+        int edge = sr.x + sr.w - 1; /* explorer's right border; the pane's left border is next to it */
+        if (cx == edge || cx == edge + 1) {
+            *off = cx - edge;
+            return DRAG_SIDEBAR;
+        }
+    }
+    if (A.split == SPLIT_SIDE) {
+        Rect p0 = A.panes[0].rect;
+        int edge = p0.x + p0.w - 1;
+        if ((cx == edge || cx == edge + 1) && cy >= p0.y && cy < p0.y + p0.h) {
+            *off = cx - edge;
+            return DRAG_SPLIT;
+        }
+    } else if (A.split == SPLIT_STACK) {
+        Rect p0 = A.panes[0].rect;
+        int edge = p0.y + p0.h - 1;
+        bool tabs = cy == edge + 1 && on_tab_label(&A.panes[1], cx);
+        if ((cy == edge || cy == edge + 1) && !tabs && cx >= p0.x && cx < p0.x + p0.w) {
+            *off = cy - edge;
+            return DRAG_SPLIT;
+        }
+    }
+    return DRAG_NONE;
+}
+
+static MouseCursor drag_cursor(int kind)
+{
+    if (kind == DRAG_SIDEBAR || (kind == DRAG_SPLIT && A.split == SPLIT_SIDE))
+        return CURSOR_RESIZE_EW;
+    if (kind == DRAG_SPLIT)
+        return CURSOR_RESIZE_NS;
+    return CURSOR_ARROW;
+}
+
+static void drag_border(int cx, int cy)
+{
+    if (A.drag == DRAG_SIDEBAR) {
+        A.side_w = clampi(cx - A.drag_off + 1, SIDEBAR_MIN_W, A.cols - 2 * MIN_PANE_COLS);
+    } else if (A.drag == DRAG_SPLIT && A.split == SPLIT_SIDE && A.area.w > 0) {
+        int w0 = clampi(cx - A.drag_off - A.area.x + 1, MIN_PANE_COLS, A.area.w - MIN_PANE_COLS);
+        A.split_frac = (float)w0 / (float)A.area.w;
+    } else if (A.drag == DRAG_SPLIT && A.split == SPLIT_STACK && A.area.h > 0) {
+        int h0 = clampi(cy - A.drag_off - A.area.y + 1, MIN_PANE_ROWS, A.area.h - MIN_PANE_ROWS);
+        A.split_frac = (float)h0 / (float)A.area.h;
+    }
+}
+
+/* Text position under screen cell (cx, cy) of a pane; scrolls when outside the text. */
+static size_t pos_from_cell(Pane *p, Tab *t, int cx, int cy)
+{
+    Doc *d = tab_doc(t);
+    size_t nlines = buf_line_count(&d->buf);
+    long long row = cy - p->text_y;
+    if (row < 0 && t->top > 0) { /* dragging above or below the text scrolls it */
+        t->top--;
+        row = 0;
+    } else if (row >= p->body_h && t->top + (size_t)p->body_h < nlines) {
+        t->top++;
+        row = p->body_h - 1;
+    }
+    if (row < 0)
+        row = 0;
+    size_t line = t->top + (size_t)row;
+    if (line >= nlines)
+        return buf_len(&d->buf);
+    int col = cx < p->text_x ? 0 : t->left + (cx - p->text_x);
+    return pos_at_col(d, line, col);
+}
+
+/* Click in a pane's text: place the cursor, Shift extends, Alt adds a cursor,
+ * double-click selects a word, triple-click a line. */
+static void click_text(Pane *p, int cx, int cy, int clicks, unsigned mods)
+{
+    if (p->ntabs == 0 || cy < p->text_y || cy >= p->text_y + p->body_h)
+        return;
+    if (cx < p->rect.x + 1 || cx >= p->rect.x + p->rect.w - 1)
+        return;
+    Tab *t = &p->tabs[p->active];
+    Doc *d = tab_doc(t);
+    size_t pos = pos_from_cell(p, t, cx, cy);
+
+    if (A.find.open && A.find.pane == A.focus)
+        A.find.focused = false;
+
+    if (mods & MOD_ALT) {
+        add_cur(t, pos, pos);
+        normalize(t);
+        return;
+    }
+    if (mods & MOD_SHIFT) {
+        Cur *c = primary(t);
+        Cur keep = *c;
+        keep.head = pos;
+        keep.goal = col_of(d, pos);
+        t->curs[0] = keep;
+        t->ncurs = 1;
+    } else if (clicks == 2) {
+        size_t s, e;
+        if (word_at(d, pos, &s, &e))
+            set_single(t, s, e);
+        else
+            set_single(t, pos, pos);
+    } else if (clicks >= 3) {
+        size_t line = buf_line_of(&d->buf, pos);
+        size_t e = line + 1 < buf_line_count(&d->buf) ? buf_line_start(&d->buf, line + 1) : buf_len(&d->buf);
+        set_single(t, buf_line_start(&d->buf, line), e);
+    } else {
+        set_single(t, pos, pos);
+    }
+    t->follow = false;
+    A.drag = DRAG_SELECT;
+    A.drag_pane = (int)(p - A.panes);
+}
+
+static void handle_click(const Event *ev)
+{
+    if (ev->button != MOUSE_LEFT)
+        return;
+    int cx, cy;
+    pixel_to_cell(ev->x, ev->y, &cx, &cy);
+
+    int off;
+    int kind = border_at(cx, cy, &off);
+    if (kind != DRAG_NONE) {
+        if (ev->clicks >= 2) { /* double-click a border: back to the default size */
+            if (kind == DRAG_SIDEBAR)
+                A.side_w = 0;
+            else
+                A.split_frac = 0.5f;
+            return;
+        }
+        A.drag = kind;
+        A.drag_off = off;
+        return;
+    }
+
+    if (rect_contains(A.side_rect, cx, cy)) {
+        A.focus = -1;
+        int row = cy - (A.side_rect.y + 1);
+        if (row >= 0 && row < A.side_rect.h - 2 && A.side_top + row < explorer_count()) {
+            A.side_sel = A.side_top + row;
+            ExpRow e = explorer_row(A.side_sel);
+            /* folders open with one click, files with a double-click */
+            if (e.is_dir ? ev->clicks == 1 : ev->clicks >= 2)
+                explorer_activate();
+        }
+        return;
+    }
+
+    for (int i = 0; i < pane_count(); i++) {
+        Pane *p = &A.panes[i];
+        if (!rect_contains(p->rect, cx, cy))
+            continue;
+        focus_pane(i);
+        if (cy == p->rect.y) {
+            for (int k = 0; k < p->nhits; k++)
+                if (cx >= p->hits[k].x0 && cx < p->hits[k].x1)
+                    p->active = k;
+        } else {
+            click_text(p, cx, cy, ev->clicks, ev->mods);
+        }
+        return;
+    }
+}
+
+static void handle_wheel(const Event *ev)
+{
+    A.wheel_acc += ev->wheel_y;
+    int notches = (int)A.wheel_acc;
+    if (notches == 0)
+        return;
+    A.wheel_acc -= (float)notches;
+
+    if (ev->mods & MOD_CTRL) { /* Ctrl+wheel = font size */
+        render_set_step(render_step() + (notches > 0 ? 1 : -1));
+        return;
+    }
+
+    int cx, cy;
+    pixel_to_cell(ev->x, ev->y, &cx, &cy);
+    if (rect_contains(A.side_rect, cx, cy)) {
+        A.side_top -= notches * 3;
+        return;
+    }
+    for (int i = 0; i < pane_count(); i++) {
+        Pane *p = &A.panes[i];
+        if (!rect_contains(p->rect, cx, cy) || !p->ntabs)
+            continue;
+        Tab *t = &p->tabs[p->active];
+        long long top = (long long)t->top - notches * 3;
+        long long max = (long long)buf_line_count(&tab_doc(t)->buf) - 1;
+        t->top = (size_t)(top < 0 ? 0 : top > max ? max : top);
+    }
+}
+
+/* ---- events ----------------------------------------------------------------------------- */
+
+int app_timeout_ms(void)
+{
+    if (!A.win_focused || !focused_tab())
+        return -1; /* no blinking cursor visible: sleep until an event */
+    uint64_t since = plat_ticks_ms() - A.blink_epoch;
+    return (int)(BLINK_MS - since % BLINK_MS);
+}
+
+bool app_handle(const Event *ev)
+{
+    /* typing or clicking shows the cursor right away */
+    if (ev->type == EV_KEY || ev->type == EV_TEXT || ev->type == EV_MOUSE_DOWN)
+        A.blink_epoch = plat_ticks_ms();
+
+    switch (ev->type) {
+    case EV_QUIT:
+        return !confirm_quit();
+    case EV_KEY:
+        if (ev->key == 'f' && (ev->mods & MOD_CTRL) && A.find.open) {
+            A.find.focused = true; /* Ctrl+F again: back into the find field */
+            A.find.fresh = true;
+        }
+        if (handle_global_key(ev->key, ev->mods))
+            break;
+        if (A.focus < 0)
+            handle_explorer_key(ev->key);
+        else
+            handle_editor_key(ev->key, ev->mods);
+        break;
+    case EV_TEXT:
+        if (A.focus >= 0 && A.find.open && A.find.focused && A.find.pane == A.focus)
+            find_type(ev->text);
+        else if (A.focus >= 0 && focused_tab())
+            type_text(focused_tab(), ev->text, strlen(ev->text));
+        break;
+    case EV_FOCUS:
+        A.win_focused = ev->focused;
+        A.blink_epoch = plat_ticks_ms();
+        break;
+    case EV_MOUSE_DOWN:
+        handle_click(ev);
+        break;
+    case EV_MOUSE_UP:
+        if (ev->button == MOUSE_LEFT)
+            A.drag = DRAG_NONE;
+        break;
+    case EV_MOUSE_MOVE: {
+        int cx, cy;
+        pixel_to_cell(ev->x, ev->y, &cx, &cy);
+        bool held = ev->buttons & MOUSE_MASK(MOUSE_LEFT);
+        if (A.drag == DRAG_SELECT && held) {
+            Pane *p = &A.panes[A.drag_pane];
+            if (p->ntabs) {
+                Tab *t = &p->tabs[p->active];
+                Cur *c = primary(t);
+                c->head = pos_from_cell(p, t, cx, cy);
+                c->goal = col_of(tab_doc(t), c->head);
+                normalize(t);
+            }
+        } else if (A.drag != DRAG_NONE && held) {
+            drag_border(cx, cy);
+            plat_set_mouse_cursor(drag_cursor(A.drag));
+        } else {
+            int off;
+            A.drag = DRAG_NONE;
+            plat_set_mouse_cursor(drag_cursor(border_at(cx, cy, &off)));
+        }
+        break;
+    }
+    case EV_WHEEL:
+        handle_wheel(ev);
+        break;
+    case EV_DROP_FILE: {
+        int doc = open_doc(ev->text);
+        if (doc >= 0) {
+            int pane = A.focus >= 0 ? A.focus : clampi(A.last_pane, 0, pane_count() - 1);
+            open_in_pane(pane, doc);
+            focus_pane(pane);
+        }
+        break;
+    }
+    default:
+        break;
+    }
+    return true;
+}

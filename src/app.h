@@ -1,0 +1,30 @@
+/* app.h - the workbench: explorer sidebar, editor panes, tabs and splits. */
+#ifndef CEDIT_APP_H
+#define CEDIT_APP_H
+
+#include "platform.h"
+#include "screen.h"
+#include "settings.h"
+
+#include <stdbool.h>
+#include <stdint.h>
+
+/* root: folder shown in the explorer. files: files to open (may be none). */
+bool app_init(const char *root, int nfiles, char **files);
+void app_shutdown(void);
+
+/* Settings the workbench owns (theme, line numbers, explorer width). */
+void app_apply_settings(const Settings *s);
+void app_store_settings(Settings *s);
+
+/* Handles one event. Returns false when cedit should quit. */
+bool app_handle(const Event *ev);
+
+void app_draw(Screen *s);
+uint32_t app_clear_color(void);
+
+/* How long the event loop may sleep before the next redraw is due
+ * (cursor blink), or -1 to sleep until the next event. */
+int app_timeout_ms(void);
+
+#endif

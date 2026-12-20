@@ -1,0 +1,5 @@
+# Keep LF everywhere (the Makefile and vendored sources are used on Linux and macOS too)
+* text=auto eol=lf
+*.dmg binary
+*.ttf binary
+*.png binary
