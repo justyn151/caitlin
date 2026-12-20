@@ -233,6 +233,7 @@ Optional CRT effect (scanlines/glow) at the very end, off by default.
 | Ctrl+E | Focus explorer; in the explorer, back to the editor | ✓ |
 | Explorer: Enter / Right / Left | Open file or expand/collapse folder / expand, step in / collapse, go to parent | ✓ |
 | Explorer: F5, Esc | Re-read folders / back to the editor | ✓ |
+| Explorer: F2, Delete | Rename / delete (asks first; folders with everything in them) | ✓ |
 | Ctrl+1 / Ctrl+2 | Focus pane 1 / 2 | ✓ |
 | Ctrl+\ | Split (cycles: side by side → stacked → single) | ✓ (final split commands in M5) |
 | Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab | ✓ |
@@ -240,7 +241,9 @@ Optional CRT effect (scanlines/glow) at the very end, off by default.
 | Alt+Enter | Fullscreen | ✓ |
 | Ctrl+T | Toggle theme | ✓ temporary → palette in M5 |
 | Ctrl+Shift+L | Toggle line numbers | ✓ temporary → palette in M5 |
-| Ctrl+N / Ctrl+O / Ctrl+Shift+S | New / Open / Save As | M5 |
+| Ctrl+N / Ctrl+Shift+N | New file / new folder (in the explorer's selection, else next to the current file) | ✓ |
+| Ctrl+O, Ctrl+P | Open a file by name (fuzzy search over the explorer folder) | ✓ |
+| Ctrl+Shift+S | Save As | ✓ |
 | Ctrl+Z / Ctrl+Y (Ctrl+Shift+Z) | Undo / Redo (typing is grouped; restores the cursors too) | ✓ |
 | Ctrl+X / C / V / A | Cut / Copy / Paste / Select all; with no selection, cut/copy take the whole line (pasted above the cursor) | ✓ |
 | Shift+arrows (+Ctrl), Shift+Home/End/PgUp/PgDn | Select | ✓ |
@@ -248,13 +251,13 @@ Optional CRT effect (scanlines/glow) at the very end, off by default.
 | Ctrl+Alt+Up / Down | Add a cursor on the line above / below | ✓ |
 | Esc | Close find; else back to one cursor; else drop the selection | ✓ |
 | Ctrl+F, Enter / Shift+Enter, F3 / Shift+F3 | Find (incremental, smart case, match count) / next / previous | ✓ |
-| Ctrl+H | Replace | M5 |
-| Ctrl+G | Go to line | M5 |
+| Ctrl+H | Replace: Tab switches Find/With, Enter replaces and goes to the next, Ctrl+Enter replaces all | ✓ |
+| Ctrl+G | Go to line (or line:column) | ✓ |
 | Ctrl+Space | Word completion (also opens by itself after 2 letters; Tab/Enter accept, Esc closes) | ✓ |
 | Ctrl+/ | Toggle comment (`//` in C, `#` in Makefiles and scripts) | ✓ |
 | Shift+Tab | Outdent the lines under the cursors | ✓ |
 | Ctrl+Shift+\ | Jump to the matching bracket (the bracket and its partner are highlighted) | ✓ |
-| Ctrl+P / Ctrl+Shift+P | Quick open / Command palette | M5 |
+| Ctrl+Shift+P, F1 | Command palette: every command, fuzzy search, shows its key | ✓ |
 | F9 / Ctrl+F9 | Build / Build & run | M6 |
 
 Mouse: click focuses a pane/explorer and places the cursor, drag selects, Shift+click extends,
@@ -287,10 +290,13 @@ blinking at 530 ms while the window has focus, steady when it doesn't.
 - [x] **M4 — C comfort**: auto-indent after `{` (and `{|}` split onto three lines), `}` lines
       up with its `{`, Backspace removes a whole indent level, bracket matching (skips
       comments and strings) with highlight and jump, toggle comment, indent/outdent selection.
-- [ ] **M5 — Full workbench** ← next: simple word autocomplete (done: words from open files +
-      C keywords/libc names, nearest first), explorer new/rename/delete, command palette, quick
-      open, Turbo-style dialogs (save as, find/replace, go to line, unsaved changes), warn when a file changed on disk.
-- [ ] **M6 — Build integration**: F9 runs `make` (configurable), output panel, parse
+- [x] **M5 — Full workbench**: word autocomplete (open files + C keywords/libc names, nearest
+      first), Emacs-style block movement (Ctrl+Up/Down), command palette, quick open,
+      Turbo-style dialogs with shadows (Save As, New File/Folder, Rename, Go to Line),
+      Replace in the find box, explorer new/rename/delete, files changed by other programs
+      reload when cedit gets focus back (asks if there are unsaved changes; Undo restores).
+      Yes/no prompts still use the system message box (Turbo-style versions later).
+- [ ] **M6 — Build integration** ← next: F9 runs `make` (configurable), output panel, parse
       `file:line:col` errors, Enter jumps to the error.
 - [ ] **M7 — Polish**: config file (theme, font, tab width, line numbers, keys), session restore,
       recent files, large-file performance, swap-file crash recovery, optional terminal

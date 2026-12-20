@@ -2,6 +2,7 @@
 #include "platform.h"
 #include "sdl_internal.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -489,4 +490,53 @@ void plat_free_dir(DirEntry *entries, int count)
     for (int i = 0; i < count; i++)
         free(entries[i].name);
     free(entries);
+}
+
+/* ---- file system operations ----------------------------------------------- */
+
+bool plat_path_exists(const char *path)
+{
+    SDL_PathInfo info;
+    return SDL_GetPathInfo(path, &info) && info.type != SDL_PATHTYPE_NONE;
+}
+
+bool plat_make_dir(const char *path)
+{
+    return SDL_CreateDirectory(path);
+}
+
+bool plat_rename(const char *from, const char *to)
+{
+    return SDL_RenamePath(from, to);
+}
+
+/* Deletes a file, or a folder with everything in it. */
+bool plat_remove(const char *path)
+{
+    if (plat_is_dir(path)) {
+        DirEntry *e;
+        int n = plat_list_dir(path, &e);
+        bool ok = n >= 0;
+        for (int i = 0; i < n && ok; i++) {
+            size_t len = strlen(path) + strlen(e[i].name) + 2;
+            char *child = malloc(len);
+            if (!child) {
+                ok = false;
+                break;
+            }
+            snprintf(child, len, "%s/%s", path, e[i].name);
+            ok = plat_remove(child);
+            free(child);
+        }
+        if (n > 0)
+            plat_free_dir(e, n);
+        if (!ok)
+            return false;
+    }
+    return SDL_RemovePath(path);
+}
+
+const char *plat_last_error(void)
+{
+    return SDL_GetError();
 }

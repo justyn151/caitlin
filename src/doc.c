@@ -56,6 +56,30 @@ static bool detect_tabs(const char *t, size_t n)
     return tabs > spaces;
 }
 
+/* Strips the BOM and turns CRLF into LF in place; returns the start of the text. */
+static char *decode(char *text, size_t *len, bool *bom, bool *crlf)
+{
+    char *p = text;
+    size_t n = *len;
+    *bom = n >= 3 && (unsigned char)p[0] == 0xEF && (unsigned char)p[1] == 0xBB &&
+           (unsigned char)p[2] == 0xBF;
+    if (*bom) {
+        p += 3;
+        n -= 3;
+    }
+    /* line endings follow the first line break; "\r\n" becomes "\n" in memory */
+    char *nl = memchr(p, '\n', n);
+    *crlf = nl && nl > p && nl[-1] == '\r';
+    size_t w = 0;
+    for (size_t r = 0; r < n; r++) {
+        if (p[r] == '\r' && r + 1 < n && p[r + 1] == '\n')
+            continue;
+        p[w++] = p[r];
+    }
+    *len = w;
+    return p;
+}
+
 Doc *doc_open(const char *path, char *err, size_t errlen)
 {
     Doc *d = calloc(1, sizeof *d);
@@ -85,25 +109,8 @@ Doc *doc_open(const char *path, char *err, size_t errlen)
         return NULL;
     }
 
-    char *p = text;
-    if (len >= 3 && (unsigned char)p[0] == 0xEF && (unsigned char)p[1] == 0xBB &&
-        (unsigned char)p[2] == 0xBF) {
-        d->bom = true;
-        p += 3;
-        len -= 3;
-    }
-
-    /* line endings follow the first line break; "\r\n" becomes "\n" in memory */
-    char *nl = memchr(p, '\n', len);
-    d->crlf = nl && nl > p && nl[-1] == '\r';
-    size_t w = 0;
-    for (size_t r = 0; r < len; r++) {
-        if (p[r] == '\r' && r + 1 < len && p[r + 1] == '\n')
-            continue;
-        p[w++] = p[r];
-    }
-    len = w;
-
+    char *p = decode(text, &len, &d->bom, &d->crlf);
+    d->disk_stamp = plat_file_mtime(path);
     d->indent_tabs = detect_tabs(p, len);
     bool ok = buf_set(&d->buf, p, len);
     free(text);
@@ -162,6 +169,7 @@ bool doc_save(Doc *d, char *err, size_t errlen)
     free(out);
     if (ok) {
         d->saved_id = d->nundo ? d->undo[d->nundo - 1].id : 0;
+        d->disk_stamp = plat_file_mtime(d->path);
         d->modified = false;
         d->is_new = false;
     }
@@ -495,4 +503,52 @@ SynState doc_syn_state(Doc *d, size_t line)
         d->syn_valid++;
     }
     return d->syn[line];
+}
+
+bool doc_set_path(Doc *d, const char *path)
+{
+    char *p = dup_str(path);
+    if (!p)
+        return false;
+    free(d->path);
+    d->path = p;
+    d->name = base_name(p);
+    bool was_c = d->is_c;
+    d->is_c = has_c_ext(d->name);
+    if (d->is_c != was_c)
+        d->syn_valid = 0;
+    d->disk_stamp = plat_file_mtime(p);
+    return true;
+}
+
+bool doc_reload(Doc *d, char *err, size_t errlen)
+{
+    char *text = NULL;
+    size_t len = 0;
+    if (plat_read_file(d->path, &text, &len) != FILE_OK) {
+        snprintf(err, errlen, "Cannot read %s", d->path);
+        return false;
+    }
+    char *p = decode(text, &len, &d->bom, &d->crlf);
+    doc_begin(d, EDIT_OTHER, NULL, 0, 0);
+    bool ok = doc_replace(d, 0, buf_len(&d->buf), p, len);
+    doc_end(d, NULL, 0);
+    free(text);
+    if (!ok) {
+        snprintf(err, errlen, "out of memory");
+        return false;
+    }
+    d->saved_id = d->nundo ? d->undo[d->nundo - 1].id : 0;
+    d->modified = false;
+    d->is_new = false;
+    d->disk_stamp = plat_file_mtime(d->path);
+    return true;
+}
+
+bool doc_changed_on_disk(Doc *d)
+{
+    if (d->is_new)
+        return false;
+    int64_t now = plat_file_mtime(d->path);
+    return now != 0 && now != d->disk_stamp;
 }

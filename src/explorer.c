@@ -201,3 +201,11 @@ void explorer_refresh(void)
     load(&g_root);
     rebuild_rows();
 }
+
+int explorer_find(const char *path)
+{
+    for (int i = 0; i < g_nrows; i++)
+        if (strcmp(g_rows[i]->path, path) == 0)
+            return i;
+    return -1;
+}

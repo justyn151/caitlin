@@ -50,6 +50,7 @@ typedef struct Doc {
     bool indent_tabs;   /* Tab key inserts '\t' (else spaces) */
     bool modified;      /* differs from the last save (follows undo/redo) */
     bool is_new;        /* file didn't exist yet; created on first save */
+    int64_t disk_stamp; /* file's modification stamp when last read or saved */
 
     UndoTxn *undo, *redo;
     int nundo, undo_cap, nredo, redo_cap;
@@ -84,6 +85,16 @@ bool doc_undo(Doc *d, const Sel **sels, int *nsels);
 bool doc_redo(Doc *d, const Sel **sels, int *nsels);
 
 /* Copies [pos, pos+n) into a new NUL-terminated string (free it). */
+/* Points the document at another file (Save As, rename). */
+bool doc_set_path(Doc *d, const char *path);
+
+/* Reads the file again; the change is one undo step and the document counts as
+ * saved. Returns false (with err) if the file can't be read. */
+bool doc_reload(Doc *d, char *err, size_t errlen);
+
+/* The file changed on disk since it was last read or saved. */
+bool doc_changed_on_disk(Doc *d);
+
 char *doc_text(Doc *d, size_t pos, size_t n);
 
 /* Search for needle starting at `from`, wrapping around the end.

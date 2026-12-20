@@ -102,6 +102,19 @@ FileStatus plat_read_file(const char *path, char **data, size_t *len)
     return FILE_OK;
 }
 
+int64_t plat_file_mtime(const char *path)
+{
+    wchar_t *w = widen(path);
+    WIN32_FILE_ATTRIBUTE_DATA a;
+    bool ok = w && GetFileAttributesExW(w, GetFileExInfoStandard, &a);
+    free(w);
+    if (!ok)
+        return 0;
+    /* write time plus size: catches changes even within the clock's resolution */
+    int64_t t = ((int64_t)a.ftLastWriteTime.dwHighDateTime << 32) | a.ftLastWriteTime.dwLowDateTime;
+    return t ^ ((int64_t)a.nFileSizeLow << 1);
+}
+
 char *plat_full_path(const char *path)
 {
     wchar_t *w = widen(path);
@@ -115,6 +128,9 @@ char *plat_full_path(const char *path)
         out = len > 0 ? malloc((size_t)len) : NULL;
         if (out)
             WideCharToMultiByte(CP_UTF8, 0, full, -1, out, len, NULL, NULL);
+        for (char *p = out; p && *p; p++) /* one separator everywhere; Windows accepts '/' */
+            if (*p == '\\')
+                *p = '/';
     }
     free(full);
     free(w);
@@ -187,15 +203,47 @@ done:
 #include <sys/stat.h>
 #include <unistd.h>
 
+int64_t plat_file_mtime(const char *path)
+{
+    struct stat st;
+    if (stat(path, &st) != 0)
+        return 0;
+    /* seconds plus size: catches most changes within the same second too */
+    return (int64_t)st.st_mtime * 1000003 + (int64_t)st.st_size;
+}
+
 char *plat_full_path(const char *path)
 {
     char *r = realpath(path, NULL);
     if (r)
         return r;
-    char *copy = malloc(strlen(path) + 1);
-    if (copy)
-        strcpy(copy, path);
-    return copy;
+    /* a file that doesn't exist yet: resolve its folder instead */
+    const char *slash = strrchr(path, '/');
+    const char *base = slash ? slash + 1 : path;
+    char *dir = NULL;
+    if (slash) {
+        size_t n = slash == path ? 1 : (size_t)(slash - path);
+        char *d = malloc(n + 1);
+        if (d) {
+            memcpy(d, path, n);
+            d[n] = '\0';
+            dir = realpath(d, NULL);
+            free(d);
+        }
+    } else {
+        dir = realpath(".", NULL);
+    }
+    char *out = NULL;
+    if (dir) {
+        size_t dn = strlen(dir);
+        out = malloc(dn + strlen(base) + 2);
+        if (out)
+            sprintf(out, "%s%s%s", dir, dn && dir[dn - 1] == '/' ? "" : "/", base);
+        free(dir);
+    } else if ((out = malloc(strlen(path) + 1))) {
+        strcpy(out, path);
+    }
+    return out;
 }
 
 FileStatus plat_read_file(const char *path, char **data, size_t *len)

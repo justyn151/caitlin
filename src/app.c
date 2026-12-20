@@ -91,6 +91,7 @@ static struct {
     bool win_focused;
     uint64_t blink_epoch;
     bool overwrite;     /* Insert key: overwrite mode */
+    bool quit;          /* the Quit command was chosen */
 
     /* find bar */
     struct {
@@ -101,6 +102,11 @@ static struct {
         char text[FIND_MAX + 1];
         int len;
         size_t origin;  /* where the search started (incremental search) */
+        bool replace;   /* the Replace field is shown (Ctrl+H) */
+        int field;      /* 0 = find field, 1 = replace field */
+        char rtext[FIND_MAX + 1];
+        int rlen;
+        char status[32]; /* e.g. "Replaced 5", until the next key */
     } find;
 
     const Theme *theme;
@@ -116,6 +122,8 @@ static struct {
 } A;
 
 enum { MARK_SEL = 1, MARK_MATCH = 2, MARK_BRACKET = 4 };
+
+static void dlg_close(void);
 
 /* ---- small helpers -------------------------------------------------------------- */
 
@@ -611,7 +619,18 @@ static int find_doc(const char *path)
     return -1;
 }
 
+static int open_doc_raw(const char *path);
+
+/* Opens path (made absolute, so every path in cedit has one spelling). */
 static int open_doc(const char *path)
+{
+    char *full = plat_full_path(path);
+    int i = open_doc_raw(full ? full : path);
+    free(full);
+    return i;
+}
+
+static int open_doc_raw(const char *path)
 {
     int i = find_doc(path);
     if (i >= 0)
@@ -1453,10 +1472,35 @@ static void open_find(void)
     A.find.fresh = true;
     A.find.pane = A.focus;
     A.find.origin = cur_min(c);
+    A.find.field = 0;
+    A.find.status[0] = '\0';
+}
+
+/* Ctrl+H: find box with the Replace field; the cursor goes to the field that
+ * needs filling in. */
+static void open_replace(void)
+{
+    bool was_open = A.find.open && A.find.pane == A.focus;
+    if (!was_open)
+        open_find();
+    if (!A.find.open)
+        return;
+    A.find.replace = true;
+    A.find.focused = true;
+    A.find.field = A.find.len > 0 ? 1 : 0;
+    A.find.fresh = A.find.field == 0;
 }
 
 static void find_type(const char *s)
 {
+    A.find.status[0] = '\0';
+    if (A.find.field == 1) {
+        for (size_t i = 0; s[i] && A.find.rlen < FIND_MAX; i++)
+            if (s[i] != '\n' && s[i] != '\r')
+                A.find.rtext[A.find.rlen++] = s[i];
+        A.find.rtext[A.find.rlen] = '\0';
+        return;
+    }
     if (A.find.fresh) {
         A.find.len = 0;
         A.find.fresh = false;
@@ -1471,6 +1515,17 @@ static void find_type(const char *s)
 
 static void find_backspace(void)
 {
+    A.find.status[0] = '\0';
+    if (A.find.field == 1) {
+        int n = A.find.rlen;
+        if (n > 0)
+            n--;
+        while (n > 0 && ((unsigned char)A.find.rtext[n] & 0xC0) == 0x80)
+            n--;
+        A.find.rlen = n;
+        A.find.rtext[n] = '\0';
+        return;
+    }
     A.find.fresh = false;
     if (A.find.len == 0)
         return;
@@ -1480,6 +1535,98 @@ static void find_backspace(void)
     A.find.len = n;
     A.find.text[n] = '\0';
     find_update();
+}
+
+/* Positions of all matches (malloc'd), in order; *n = count. */
+static size_t *find_all(Doc *d, int *n)
+{
+    *n = 0;
+    size_t len = buf_len(&d->buf), k = (size_t)A.find.len;
+    if (k == 0 || k > len)
+        return NULL;
+    size_t cap = 64, *at = malloc(cap * sizeof *at);
+    const char *text = buf_contiguous(&d->buf);
+    bool icase = find_icase();
+    for (size_t i = 0; at && i + k <= len; i++) {
+        bool m = true;
+        for (size_t j = 0; j < k && m; j++)
+            m = icase ? tolower((unsigned char)text[i + j]) == tolower((unsigned char)A.find.text[j])
+                      : text[i + j] == A.find.text[j];
+        if (!m)
+            continue;
+        if ((size_t)*n == cap) {
+            size_t *g = realloc(at, cap * 2 * sizeof *at);
+            if (!g)
+                break;
+            at = g;
+            cap *= 2;
+        }
+        at[(*n)++] = i;
+        i += k - 1;
+    }
+    return at;
+}
+
+/* Is the main selection exactly a match? */
+static bool selection_is_match(Tab *t)
+{
+    Doc *d = tab_doc(t);
+    Cur *c = primary(t);
+    size_t k = (size_t)A.find.len;
+    if (k == 0 || cur_max(c) - cur_min(c) != k)
+        return false;
+    bool icase = find_icase();
+    for (size_t j = 0; j < k; j++) {
+        char a = buf_at(&d->buf, cur_min(c) + j), b = A.find.text[j];
+        if (icase ? tolower((unsigned char)a) != tolower((unsigned char)b) : a != b)
+            return false;
+    }
+    return true;
+}
+
+/* Enter in the Replace field: replace the selected match, then go to the next. */
+static void replace_one(void)
+{
+    Tab *t = focused_tab();
+    if (!t || A.find.len == 0)
+        return;
+    if (!selection_is_match(t)) {
+        find_next(true);
+        return;
+    }
+    Doc *d = tab_doc(t);
+    Cur *c = primary(t);
+    size_t at = cur_min(c);
+    Sel before = { c->head, c->anchor };
+    doc_begin(d, EDIT_OTHER, &before, 1, plat_ticks_ms());
+    doc_replace(d, at, (size_t)A.find.len, A.find.rtext, (size_t)A.find.rlen);
+    set_single(t, at + (size_t)A.find.rlen, at + (size_t)A.find.rlen);
+    Sel after = { t->curs[0].head, t->curs[0].anchor };
+    doc_end(d, &after, 1);
+    find_next(true);
+}
+
+/* Ctrl+Enter in the find box: replace every match, as one undo step. */
+static void replace_all(void)
+{
+    Tab *t = focused_tab();
+    if (!t || A.find.len == 0)
+        return;
+    Doc *d = tab_doc(t);
+    int n;
+    size_t *at = find_all(d, &n);
+    if (n > 0) {
+        Sel *before = sels_of(t);
+        doc_begin(d, EDIT_OTHER, before, before ? t->ncurs : 0, plat_ticks_ms());
+        for (int i = n - 1; i >= 0; i--)
+            doc_replace(d, at[i], (size_t)A.find.len, A.find.rtext, (size_t)A.find.rlen);
+        set_single(t, at[0], at[0]);
+        Sel after = { at[0], at[0] };
+        doc_end(d, &after, 1);
+        free(before);
+    }
+    free(at);
+    snprintf(A.find.status, sizeof A.find.status, "Replaced %d", n);
 }
 
 /* Counts matches and which one the main cursor is on (for "3 of 17"). */
@@ -1815,6 +1962,7 @@ void app_shutdown(void)
     free(A.roles);
     free(A.marks);
     free(A.line_clip);
+    dlg_close();
     ac_close();
     free(M.text);
     free(M.roles);
@@ -2018,15 +2166,23 @@ static void draw_find_box(Screen *s, Pane *p, Doc *d, Tab *tab, bool focused)
     int w = r.w - 4 < 44 ? r.w - 4 : 44;
     if (w < 16 || r.h < 6)
         return;
-    Rect box = { r.x + r.w - 2 - w, r.y + 1, w, 3 };
+    bool rep = A.find.replace;
+    Rect box = { r.x + r.w - 2 - w, r.y + 1, w, rep ? 4 : 3 };
     screen_fill(s, box.x, box.y, box.w, box.h, ' ', t->dialog_fg, t->dialog_bg);
     ui_frame(s, box, true, t->dialog_fg, t->dialog_bg);
-    screen_text(s, box.x + 2, box.y, w - 4, " Find ", t->dialog_fg, t->dialog_bg, 0);
+    screen_text(s, box.x + 2, box.y, w - 4, rep ? " Replace " : " Find ", t->dialog_fg, t->dialog_bg, 0);
+    int label = rep ? 6 : 0; /* "Find " / "With " in front of the fields */
+    if (rep) {
+        screen_text(s, box.x + 2, box.y + 1, 5, "Find", t->dialog_fg, t->dialog_bg, 0);
+        screen_text(s, box.x + 2, box.y + 2, 5, "With", t->dialog_fg, t->dialog_bg, 0);
+    }
 
     int index, total;
     find_count(d, cur_min(primary(tab)), &index, &total);
     char count[32];
-    if (A.find.len == 0)
+    if (A.find.status[0])
+        snprintf(count, sizeof count, "%s", A.find.status);
+    else if (A.find.len == 0)
         count[0] = '\0';
     else if (total == 0)
         snprintf(count, sizeof count, "No results");
@@ -2037,7 +2193,7 @@ static void draw_find_box(Screen *s, Pane *p, Doc *d, Tab *tab, bool focused)
     int clen = text_width(count);
 
     /* the field shows the end of the text if it's too long */
-    int fx = box.x + 2, fw = w - 4 - clen - 1;
+    int fx = box.x + 2 + label, fw = w - 4 - label - clen - 1;
     const char *shown = A.find.text;
     int tw = text_width(shown);
     while (tw > fw - 1 && *shown) {
@@ -2050,12 +2206,25 @@ static void draw_find_box(Screen *s, Pane *p, Doc *d, Tab *tab, bool focused)
     screen_text(s, fx, box.y + 1, fw, shown, ffg, fbg, 0);
     screen_text(s, box.x + w - 2 - clen, box.y + 1, clen, count, t->dialog_fg, t->dialog_bg, 0);
 
+    int rw = 0;
+    if (rep) {
+        const char *rs = A.find.rtext;
+        rw = text_width(rs);
+        int rfw = w - 4 - label;
+        while (rw > rfw - 1 && *rs) {
+            const char *e = rs + strlen(rs);
+            utf8_next(&rs, e);
+            rw--;
+        }
+        screen_text(s, fx, box.y + 2, rfw, rs, t->dialog_fg, t->dialog_bg, 0);
+    }
+
     if (focused && A.find.focused) {
         uint64_t since = plat_ticks_ms() - A.blink_epoch;
         s->cursor_visible = !A.win_focused || (since / BLINK_MS) % 2 == 0;
         s->cursor_block = false;
-        s->cursor_x = fx + tw;
-        s->cursor_y = box.y + 1;
+        s->cursor_x = fx + (A.find.field == 1 ? rw : tw);
+        s->cursor_y = box.y + 1 + (A.find.field == 1);
     }
 }
 
@@ -2221,6 +2390,8 @@ static void draw_pane(Screen *s, int pi, bool focused)
         draw_autocomplete(s, p, tab);
 }
 
+static void draw_dialog(Screen *s);
+
 void app_draw(Screen *s)
 {
     const Theme *t = A.theme;
@@ -2261,6 +2432,7 @@ void app_draw(Screen *s)
 
     for (int i = 0; i < pane_count(); i++)
         draw_pane(s, i, A.focus == i);
+    draw_dialog(s);
 }
 
 /* ---- workbench commands ------------------------------------------------------------------ */
@@ -2393,6 +2565,859 @@ static void toggle_explorer_focus(void)
     }
 }
 
+/* ---- dialogs: command palette, quick open, prompts ------------------------------------ */
+
+enum { DLG_NONE, DLG_PALETTE, DLG_QUICKOPEN, DLG_GOTO, DLG_SAVEAS, DLG_NEWFILE, DLG_NEWFOLDER, DLG_RENAME };
+
+#define DLG_ROWS      14
+#define DLG_TEXT      1024
+#define QUICKOPEN_MAX 50000
+
+typedef struct {
+    const char *name;
+    const char *keys;
+    void (*run)(void);
+} Command;
+
+static struct {
+    int kind;
+    const char *title;
+    char text[DLG_TEXT];
+    int len;
+    char hint[256];
+    char *target;               /* folder for New File/Folder, path for Rename */
+    char **files;               /* quick open: paths relative to the root */
+    int nfiles, files_cap;
+    int *shown, nshown;         /* filtered list: indexes into commands or files */
+    int sel, top;
+    int list_x, list_y, list_w, list_rows; /* for mouse clicks */
+} D;
+
+static char *path_join(const char *dir, const char *name)
+{
+    size_t dn = strlen(dir), nn = strlen(name);
+    bool sep = dn > 0 && (dir[dn - 1] == '/' || dir[dn - 1] == '\\');
+    char *p = malloc(dn + nn + 2);
+    if (!p)
+        return NULL;
+    memcpy(p, dir, dn);
+    if (!sep && dn > 0)
+        p[dn++] = '/';
+    memcpy(p + dn, name, nn + 1);
+    return p;
+}
+
+/* Folder part of a path (malloc'd); "." when there is none. */
+static char *path_dir(const char *path)
+{
+    const char *cut = NULL;
+    for (const char *p = path; *p; p++)
+        if (*p == '/' || *p == '\\')
+            cut = p;
+    if (!cut)
+        return dup_str(".");
+    size_t n = (size_t)(cut - path);
+    if (n == 0 || (n == 2 && path[1] == ':'))
+        n++; /* keep "/" and "C:\" */
+    char *d = malloc(n + 1);
+    if (d) {
+        memcpy(d, path, n);
+        d[n] = '\0';
+    }
+    return d;
+}
+
+static bool path_is_absolute(const char *p)
+{
+    return p[0] == '/' || p[0] == '\\' || (isalpha((unsigned char)p[0]) && p[1] == ':');
+}
+
+/* The path relative to the explorer root, for display ("src/app.c"). */
+static const char *rel_to_root(const char *path)
+{
+    size_t n = strlen(A.root);
+    if (strncmp(path, A.root, n) == 0 && (path[n] == '/' || path[n] == '\\'))
+        return path + n + 1;
+    return path;
+}
+
+static void dlg_free_files(void)
+{
+    for (int i = 0; i < D.nfiles; i++)
+        free(D.files[i]);
+    free(D.files);
+    D.files = NULL;
+    D.nfiles = D.files_cap = 0;
+}
+
+static void dlg_close(void)
+{
+    dlg_free_files();
+    free(D.shown);
+    free(D.target);
+    memset(&D, 0, sizeof D);
+}
+
+static void collect_files(const char *dir, const char *rel, int depth)
+{
+    if (depth > 16 || D.nfiles >= QUICKOPEN_MAX)
+        return;
+    DirEntry *e;
+    int n = plat_list_dir(dir, &e);
+    if (n <= 0)
+        return;
+    for (int i = 0; i < n && D.nfiles < QUICKOPEN_MAX; i++) {
+        const char *name = e[i].name;
+        if (name[0] == '.')
+            continue; /* .git and other hidden things */
+        if (e[i].is_dir && (strcmp(name, "build") == 0 || strcmp(name, "node_modules") == 0))
+            continue;
+        char *full = path_join(dir, name);
+        char *r = rel ? path_join(rel, name) : dup_str(name);
+        if (full && r && e[i].is_dir) {
+            collect_files(full, r, depth + 1);
+        } else if (full && r) {
+            if (D.nfiles == D.files_cap) {
+                int cap = D.files_cap ? D.files_cap * 2 : 256;
+                char **f = realloc(D.files, (size_t)cap * sizeof *f);
+                if (f) {
+                    D.files = f;
+                    D.files_cap = cap;
+                }
+            }
+            if (D.nfiles < D.files_cap) {
+                D.files[D.nfiles++] = r;
+                r = NULL;
+            }
+        }
+        free(full);
+        free(r);
+    }
+    plat_free_dir(e, n);
+}
+
+/* Fuzzy match: the query's letters in order, case-insensitive; spaces ignored.
+ * Lower is better, -1 = no match. Matches at word starts and close together win. */
+static int fuzzy_score(const char *s, const char *q)
+{
+    int score = 0, last = -1;
+    size_t i = 0;
+    for (const char *p = q; *p; p++) {
+        if (*p == ' ')
+            continue;
+        int c = tolower((unsigned char)*p);
+        while (s[i] && tolower((unsigned char)s[i]) != c)
+            i++;
+        if (!s[i])
+            return -1;
+        bool word_start = i == 0 || strchr(" /\\_-.:", s[i - 1]) ||
+                          (isupper((unsigned char)s[i]) && islower((unsigned char)s[i - 1]));
+        score += 2 * (last < 0 ? (int)i : (int)i - last - 1);
+        if (word_start)
+            score -= 3;
+        last = (int)i++;
+    }
+    return score + (int)(strlen(s) / 8);
+}
+
+static const Command *commands(int *n);
+
+typedef struct {
+    int idx, score;
+} Ranked;
+
+static int cmp_ranked(const void *a, const void *b)
+{
+    const Ranked *x = a, *y = b;
+    return x->score != y->score ? x->score - y->score : x->idx - y->idx;
+}
+
+static void dlg_filter(void)
+{
+    int ncmd;
+    const Command *cmd = commands(&ncmd);
+    int total = D.kind == DLG_PALETTE ? ncmd : D.nfiles;
+    Ranked *r = malloc((size_t)(total ? total : 1) * sizeof *r);
+    int *shown = realloc(D.shown, (size_t)(total ? total : 1) * sizeof *shown);
+    if (!r || !shown) {
+        free(r);
+        if (shown)
+            D.shown = shown;
+        D.nshown = 0;
+        return;
+    }
+    D.shown = shown;
+    int n = 0;
+    for (int i = 0; i < total; i++) {
+        int sc;
+        if (D.kind == DLG_PALETTE) {
+            sc = fuzzy_score(cmd[i].name, D.text);
+        } else {
+            const char *f = D.files[i], *base = f;
+            for (const char *p = f; *p; p++)
+                if (*p == '/')
+                    base = p + 1;
+            sc = fuzzy_score(base, D.text); /* the file name counts most */
+            if (sc < 0) {
+                sc = fuzzy_score(f, D.text);
+                if (sc >= 0)
+                    sc += 100;
+            }
+        }
+        if (sc >= 0)
+            r[n++] = (Ranked){ i, D.len ? sc : 0 };
+    }
+    qsort(r, (size_t)n, sizeof *r, cmp_ranked);
+    for (int i = 0; i < n; i++)
+        D.shown[i] = r[i].idx;
+    D.nshown = n;
+    D.sel = 0;
+    D.top = 0;
+    free(r);
+}
+
+static bool dlg_has_list(void)
+{
+    return D.kind == DLG_PALETTE || D.kind == DLG_QUICKOPEN;
+}
+
+static void dlg_open(int kind, const char *title, const char *text, const char *hint)
+{
+    dlg_close();
+    ac_close();
+    D.kind = kind;
+    D.title = title;
+    snprintf(D.text, sizeof D.text, "%s", text ? text : "");
+    D.len = (int)strlen(D.text);
+    snprintf(D.hint, sizeof D.hint, "%s", hint ? hint : "");
+    if (kind == DLG_QUICKOPEN)
+        collect_files(A.root, NULL, 0);
+    if (dlg_has_list())
+        dlg_filter();
+}
+
+static void dlg_type(const char *s)
+{
+    for (size_t i = 0; s[i] && D.len < DLG_TEXT - 1; i++)
+        if (s[i] != '\n' && s[i] != '\r' && s[i] != '\t')
+            D.text[D.len++] = s[i];
+    D.text[D.len] = '\0';
+    if (dlg_has_list())
+        dlg_filter();
+}
+
+/* The folder new files go to: the explorer's selection, else the folder of
+ * the current file, else the root. */
+static char *target_folder(void)
+{
+    if (A.focus < 0) {
+        ExpRow e = explorer_row(A.side_sel);
+        if (e.path)
+            return e.is_dir ? dup_str(e.path) : path_dir(e.path);
+    }
+    Tab *t = focused_tab();
+    if (t)
+        return path_dir(tab_doc(t)->path);
+    return dup_str(A.root);
+}
+
+/* Shows path in the explorer: opens its folder, selects it. */
+static void explorer_reveal(const char *path)
+{
+    explorer_refresh();
+    char *dir = path_dir(path);
+    int row = dir ? explorer_find(dir) : -1;
+    if (row >= 0 && !explorer_row(row).expanded)
+        explorer_set_expanded(row, true);
+    free(dir);
+    row = explorer_find(path);
+    if (row >= 0) {
+        A.side_sel = row;
+        A.side_follow = true;
+    }
+}
+
+static void open_path_in_pane(const char *path)
+{
+    int doc = open_doc(path);
+    if (doc < 0)
+        return;
+    int pane = A.focus >= 0 ? A.focus : clampi(A.last_pane, 0, pane_count() - 1);
+    open_in_pane(pane, doc);
+    focus_pane(pane);
+}
+
+/* After a rename: documents inside `from` follow it to `to`. */
+static void docs_renamed(const char *from, const char *to)
+{
+    size_t n = strlen(from);
+    for (int i = 0; i < MAX_DOCS; i++) {
+        Doc *d = A.docs[i];
+        if (!d || strncmp(d->path, from, n) != 0 || (d->path[n] && d->path[n] != '/' && d->path[n] != '\\'))
+            continue;
+        char *np = malloc(strlen(to) + strlen(d->path + n) + 1);
+        if (np) {
+            strcpy(np, to);
+            strcat(np, d->path + n);
+            doc_set_path(d, np);
+            free(np);
+        }
+    }
+}
+
+static void dlg_accept(void)
+{
+    char msg[1400];
+    int kind = D.kind;
+
+    if (kind == DLG_PALETTE) {
+        int n;
+        const Command *cmd = commands(&n);
+        int idx = D.nshown ? D.shown[D.sel] : -1;
+        dlg_close();
+        if (idx >= 0)
+            cmd[idx].run();
+        return;
+    }
+    if (kind == DLG_QUICKOPEN) {
+        char *path = D.nshown ? path_join(A.root, D.files[D.shown[D.sel]]) : NULL;
+        dlg_close();
+        if (path)
+            open_path_in_pane(path);
+        free(path);
+        return;
+    }
+    if (kind == DLG_GOTO) {
+        Tab *t = focused_tab();
+        long line = 0, col = 1;
+        if (t && sscanf(D.text, "%ld:%ld", &line, &col) >= 1 && line >= 1) {
+            Doc *d = tab_doc(t);
+            size_t nl = buf_line_count(&d->buf);
+            size_t li = (size_t)line > nl ? nl - 1 : (size_t)line - 1;
+            size_t pos = pos_at_col(d, li, col > 1 ? (int)col - 1 : 0);
+            set_single(t, pos, pos);
+            /* put the line in the middle of the view */
+            Pane *p = focused_pane();
+            t->top = li > (size_t)(p->body_h / 2) ? li - (size_t)(p->body_h / 2) : 0;
+        }
+        dlg_close();
+        return;
+    }
+
+    if (D.len == 0) {
+        dlg_close();
+        return;
+    }
+    char *path = NULL;
+    if (kind == DLG_SAVEAS)
+        path = path_is_absolute(D.text) ? dup_str(D.text) : path_join(A.root, D.text);
+    else if (kind == DLG_RENAME) {
+        char *dir = path_dir(D.target);
+        path = dir ? path_join(dir, D.text) : NULL;
+        free(dir);
+    } else
+        path = path_join(D.target, D.text);
+    char *target = D.target ? dup_str(D.target) : NULL;
+    dlg_close();
+    if (!path) {
+        free(target);
+        return;
+    }
+
+    switch (kind) {
+    case DLG_SAVEAS: {
+        Tab *t = focused_tab();
+        if (!t)
+            break;
+        Doc *d = tab_doc(t);
+        if (strcmp(path, d->path) != 0 && plat_path_exists(path)) {
+            snprintf(msg, sizeof msg, "%s already exists.\n\nReplace it?", path);
+            const char *b[] = { "Replace", "Cancel" };
+            if (plat_message_box("Save As", msg, b, 2) != 0)
+                break;
+        }
+        char *old = dup_str(d->path);
+        bool was_new = d->is_new;
+        if (old && doc_set_path(d, path)) {
+            d->is_new = true; /* a new file for the save, even if the old one existed */
+            if (!save_doc(d)) { /* put things back */
+                doc_set_path(d, old);
+                d->is_new = was_new;
+            } else {
+                explorer_reveal(path);
+            }
+        }
+        free(old);
+        break;
+    }
+    case DLG_NEWFILE: {
+        if (!plat_path_exists(path)) {
+            char err[512];
+            if (!plat_write_file_atomic(path, "", 0, err, sizeof err)) {
+                snprintf(msg, sizeof msg, "Could not create %s.\n\n%s", path, err);
+                error_box("New File", msg);
+                break;
+            }
+        }
+        explorer_reveal(path);
+        open_path_in_pane(path);
+        break;
+    }
+    case DLG_NEWFOLDER:
+        if (!plat_make_dir(path)) {
+            snprintf(msg, sizeof msg, "Could not create %s.\n\n%s", path, plat_last_error());
+            error_box("New Folder", msg);
+            break;
+        }
+        explorer_reveal(path);
+        break;
+    case DLG_RENAME:
+        if (!target || strcmp(target, path) == 0)
+            break;
+        if (plat_path_exists(path)) {
+            snprintf(msg, sizeof msg, "%s already exists.", path);
+            error_box("Rename", msg);
+            break;
+        }
+        if (!plat_rename(target, path)) {
+            snprintf(msg, sizeof msg, "Could not rename %s.\n\n%s", target, plat_last_error());
+            error_box("Rename", msg);
+            break;
+        }
+        docs_renamed(target, path);
+        explorer_reveal(path);
+        break;
+    }
+    free(path);
+    free(target);
+}
+
+/* Keys while a dialog is open (it takes all of them). */
+static void dlg_key(int key, unsigned mods)
+{
+    bool ctrl = mods & MOD_CTRL;
+    int page = DLG_ROWS - 1;
+    switch (key) {
+    case KEY_ESCAPE:    dlg_close(); return;
+    case KEY_ENTER:     dlg_accept(); return;
+    case KEY_UP:        if (D.nshown) D.sel = (D.sel + D.nshown - 1) % D.nshown; return;
+    case KEY_DOWN:      if (D.nshown) D.sel = (D.sel + 1) % D.nshown; return;
+    case KEY_PAGE_UP:   D.sel = D.sel > page ? D.sel - page : 0; return;
+    case KEY_PAGE_DOWN: D.sel = D.nshown ? (D.sel + page < D.nshown ? D.sel + page : D.nshown - 1) : 0; return;
+    case KEY_BACKSPACE:
+        if (ctrl)
+            D.len = 0;
+        else if (D.len > 0) {
+            D.len--;
+            while (D.len > 0 && ((unsigned char)D.text[D.len] & 0xC0) == 0x80)
+                D.len--;
+        }
+        D.text[D.len] = '\0';
+        if (dlg_has_list())
+            dlg_filter();
+        return;
+    default:
+        break;
+    }
+    if (ctrl && key == 'v') {
+        char *clip = plat_get_clipboard();
+        if (clip) {
+            char *nl = strpbrk(clip, "\r\n");
+            if (nl)
+                *nl = '\0';
+            dlg_type(clip);
+        }
+        free(clip);
+    }
+}
+
+static void dlg_click(int cx, int cy, int clicks)
+{
+    int row = cy - D.list_y;
+    if (dlg_has_list() && row >= 0 && row < D.list_rows && cx >= D.list_x && cx < D.list_x + D.list_w &&
+        D.top + row < D.nshown) {
+        D.sel = D.top + row;
+        dlg_accept(); /* one click picks it */
+        (void)clicks;
+        return;
+    }
+}
+
+static void draw_shadow(Screen *s, int x, int y, int w, int h)
+{
+    /* Turbo-style drop shadow: two columns right, one row below */
+    for (int yy = y + 1; yy <= y + h; yy++)
+        for (int xx = x + 2; xx < x + w + 2; xx++) {
+            if (xx < 0 || yy < 0 || xx >= s->cols || yy >= s->rows)
+                continue;
+            if (yy < y + h && xx < x + w)
+                continue;
+            Cell *c = &s->cells[yy * s->cols + xx];
+            c->bg = 0x000000;
+            c->fg = 0x555555;
+            c->attr &= (uint8_t)~ATTR_CURSOR;
+        }
+}
+
+static void draw_dialog(Screen *s)
+{
+    if (!D.kind)
+        return;
+    const Theme *t = A.theme;
+    bool list = dlg_has_list();
+    int w = s->cols - 6 < 76 ? s->cols - 6 : 76;
+    if (w < 20)
+        w = s->cols;
+    int rows = list ? (D.nshown < DLG_ROWS ? (D.nshown ? D.nshown : 1) : DLG_ROWS) : 0;
+    int h = 3 + rows + (D.hint[0] ? 1 : 0);
+    int x = (s->cols - w) / 2, y = s->rows > h + 4 ? (s->rows - h) / 5 : 0;
+
+    draw_shadow(s, x, y, w, h);
+    screen_fill(s, x, y, w, h, ' ', t->dialog_fg, t->dialog_bg);
+    ui_frame(s, (Rect){ x, y, w, h }, true, t->dialog_fg, t->dialog_bg);
+    char title[96];
+    snprintf(title, sizeof title, " %s ", D.title);
+    screen_text(s, x + (w - text_width(title)) / 2, y, w - 4, title, t->dialog_fg, t->dialog_bg, 0);
+
+    /* the input field: theme colors, like Turbo's edit boxes */
+    int fx = x + 2, fw = w - 4;
+    screen_fill(s, fx, y + 1, fw, 1, ' ', t->text, t->bg);
+    const char *shown = D.text;
+    int tw = text_width(shown);
+    while (tw > fw - 2 && *shown) {
+        const char *e = shown + strlen(shown);
+        utf8_next(&shown, e);
+        tw--;
+    }
+    screen_text(s, fx + 1, y + 1, fw - 1, shown, t->text, t->bg, 0);
+    uint64_t since = plat_ticks_ms() - A.blink_epoch;
+    s->cursor_visible = !A.win_focused || (since / BLINK_MS) % 2 == 0;
+    s->cursor_block = false;
+    s->cursor_x = fx + 1 + tw;
+    s->cursor_y = y + 1;
+
+    D.list_x = x + 1;
+    D.list_y = y + 2;
+    D.list_w = w - 2;
+    D.list_rows = rows;
+    if (list) {
+        if (D.sel < D.top)
+            D.top = D.sel;
+        if (D.sel >= D.top + rows)
+            D.top = D.sel - rows + 1;
+        int ncmd;
+        const Command *cmd = commands(&ncmd);
+        if (D.nshown == 0)
+            screen_text(s, x + 3, y + 2, w - 6, D.kind == DLG_QUICKOPEN && D.nfiles == 0 ? "No files" : "No matches",
+                        t->dialog_fg, t->dialog_bg, 0);
+        for (int r = 0; r < rows && D.top + r < D.nshown; r++) {
+            int i = D.shown[D.top + r];
+            bool sel = D.top + r == D.sel;
+            uint32_t fg = sel ? t->sel_fg : t->dialog_fg, bg = sel ? t->sel_bg : t->dialog_bg;
+            int ry = y + 2 + r;
+            screen_fill(s, x + 1, ry, w - 2, 1, ' ', fg, bg);
+            if (D.kind == DLG_PALETTE) {
+                int kl = text_width(cmd[i].keys);
+                screen_text(s, x + 3, ry, w - 6 - kl - 1, cmd[i].name, fg, bg, 0);
+                screen_text(s, x + w - 3 - kl, ry, kl, cmd[i].keys, fg, bg, 0);
+            } else {
+                /* file name first, then its folder */
+                const char *f = D.files[i], *base = f;
+                for (const char *p = f; *p; p++)
+                    if (*p == '/')
+                        base = p + 1;
+                int used = screen_text(s, x + 3, ry, w - 6, base, fg, bg, ATTR_BOLD);
+                if (base > f && used + 2 < w - 6) {
+                    char dir[DLG_TEXT];
+                    snprintf(dir, sizeof dir, "%.*s", (int)(base - f - 1), f);
+                    screen_text(s, x + 3 + used + 2, ry, w - 6 - used - 2, dir, fg, bg, 0);
+                }
+            }
+        }
+        if (D.nshown > rows)
+            ui_vscroll(s, x + w - 1, y + 2, rows, D.top, rows, D.nshown, t);
+    }
+    if (D.hint[0])
+        screen_text(s, x + 2, y + h - 2, w - 4, D.hint, t->dialog_fg, t->dialog_bg, 0);
+}
+
+/* ---- commands (also listed in the palette) ---- */
+
+static void cmd_quick_open(void)
+{
+    dlg_open(DLG_QUICKOPEN, "Open File", NULL, NULL);
+}
+
+static void cmd_palette(void)
+{
+    dlg_open(DLG_PALETTE, "Commands", NULL, NULL);
+}
+
+static void cmd_goto_line(void)
+{
+    Tab *t = focused_tab();
+    if (!t)
+        return;
+    char hint[96];
+    snprintf(hint, sizeof hint, "Line number (1-%zu), or line:column",
+             buf_line_count(&tab_doc(t)->buf));
+    dlg_open(DLG_GOTO, "Go to Line", NULL, hint);
+}
+
+static void cmd_save_as(void)
+{
+    Tab *t = focused_tab();
+    if (t)
+        dlg_open(DLG_SAVEAS, "Save As", tab_doc(t)->path, "Full path, or relative to the explorer folder");
+}
+
+static void open_new_dialog(int kind, const char *title)
+{
+    char *dir = target_folder();
+    if (!dir)
+        return;
+    char hint[300];
+    snprintf(hint, sizeof hint, "In %s", strcmp(dir, A.root) == 0 ? explorer_row(0).name : rel_to_root(dir));
+    dlg_open(kind, title, NULL, hint);
+    D.target = dir;
+}
+
+static void cmd_new_file(void)
+{
+    open_new_dialog(DLG_NEWFILE, "New File");
+}
+
+static void cmd_new_folder(void)
+{
+    open_new_dialog(DLG_NEWFOLDER, "New Folder");
+}
+
+static void cmd_rename(void)
+{
+    ExpRow e = explorer_row(A.side_sel);
+    if (!e.path || A.side_sel == 0)
+        return; /* not the root folder */
+    dlg_open(DLG_RENAME, "Rename", e.name, rel_to_root(e.path));
+    D.target = dup_str(e.path);
+}
+
+static void cmd_delete(void)
+{
+    ExpRow e = explorer_row(A.side_sel);
+    if (!e.path || A.side_sel == 0)
+        return;
+    char msg[800];
+    snprintf(msg, sizeof msg, "Delete %s%s?\n\nThis can't be undone.", rel_to_root(e.path),
+             e.is_dir ? " and everything in it" : "");
+    const char *b[] = { "Delete", "Cancel" };
+    if (plat_message_box("Delete", msg, b, 2) != 0)
+        return;
+    char *path = dup_str(e.path);
+    if (!path)
+        return;
+    if (!plat_remove(path)) {
+        snprintf(msg, sizeof msg, "Could not delete %s.\n\n%s", path, plat_last_error());
+        error_box("Delete", msg);
+    }
+    /* open documents of deleted files stay open; saving creates them again */
+    size_t n = strlen(path);
+    for (int i = 0; i < MAX_DOCS; i++)
+        if (A.docs[i] && strncmp(A.docs[i]->path, path, n) == 0 &&
+            (!A.docs[i]->path[n] || A.docs[i]->path[n] == '/' || A.docs[i]->path[n] == '\\'))
+            A.docs[i]->is_new = true;
+    free(path);
+    explorer_refresh();
+    A.side_sel = clampi(A.side_sel, 0, explorer_count() - 1);
+    A.side_follow = true;
+}
+
+/* Reloads a document from disk, keeping every view's cursors where they were. */
+static void reload_doc(int di)
+{
+    Doc *d = A.docs[di];
+    Cur *saved[MAX_PANES][MAX_TABS] = { { 0 } };
+    for (int p = 0; p < MAX_PANES; p++)
+        for (int i = 0; i < A.panes[p].ntabs; i++) {
+            Tab *t = &A.panes[p].tabs[i];
+            if (t->doc == di && (saved[p][i] = malloc((size_t)t->ncurs * sizeof *t->curs)))
+                memcpy(saved[p][i], t->curs, (size_t)t->ncurs * sizeof *t->curs);
+        }
+    char err[512];
+    if (!doc_reload(d, err, sizeof err))
+        error_box("Reload failed", err);
+    size_t len = buf_len(&d->buf);
+    for (int p = 0; p < MAX_PANES; p++)
+        for (int i = 0; i < A.panes[p].ntabs; i++) {
+            Tab *t = &A.panes[p].tabs[i];
+            if (!saved[p][i])
+                continue;
+            memcpy(t->curs, saved[p][i], (size_t)t->ncurs * sizeof *t->curs);
+            for (int k = 0; k < t->ncurs; k++) {
+                Cur *c = &t->curs[k];
+                c->head = c->head > len ? len : c->head;
+                c->anchor = c->anchor > len ? len : c->anchor;
+                /* don't leave a cursor inside a UTF-8 character */
+                while (c->head > 0 && c->head < len && ((unsigned char)buf_at(&d->buf, c->head) & 0xC0) == 0x80)
+                    c->head--;
+                while (c->anchor > 0 && c->anchor < len && ((unsigned char)buf_at(&d->buf, c->anchor) & 0xC0) == 0x80)
+                    c->anchor--;
+                c->goal = col_of(d, c->head);
+            }
+            normalize(t);
+            free(saved[p][i]);
+        }
+}
+
+/* When cedit gets focus back: pick up files changed by other programs. */
+static void check_disk_changes(void)
+{
+    for (int i = 0; i < MAX_DOCS; i++) {
+        Doc *d = A.docs[i];
+        if (!d || !doc_changed_on_disk(d))
+            continue;
+        if (d->modified) {
+            char msg[700];
+            snprintf(msg, sizeof msg,
+                     "%s was changed by another program.\n\nReload it? Your unsaved changes here "
+                     "would be lost (Undo brings them back).", d->name);
+            const char *b[] = { "Reload", "Keep Mine" };
+            if (plat_message_box("File changed on disk", msg, b, 2) != 0) {
+                d->disk_stamp = plat_file_mtime(d->path); /* don't ask again for this change */
+                continue;
+            }
+        }
+        reload_doc(i);
+    }
+}
+
+static void cmd_reload(void)
+{
+    Tab *t = focused_tab();
+    if (!t || tab_doc(t)->is_new)
+        return;
+    if (tab_doc(t)->modified) {
+        const char *b[] = { "Reload", "Cancel" };
+        if (plat_message_box("Reload", "Discard your unsaved changes and reload the file?\n\n(Undo brings them back.)", b, 2) != 0)
+            return;
+    }
+    reload_doc(t->doc);
+}
+
+static void cmd_save(void)
+{
+    Tab *t = focused_tab();
+    if (t)
+        save_doc(tab_doc(t));
+}
+
+static void cmd_save_all(void)
+{
+    for (int i = 0; i < MAX_DOCS; i++)
+        if (A.docs[i] && A.docs[i]->modified && !save_doc(A.docs[i]))
+            return;
+}
+
+static void with_tab(void (*fn)(Tab *))
+{
+    Tab *t = focused_tab();
+    if (t)
+        fn(t);
+}
+
+static void undo_tab(Tab *t) { undo_redo(t, false); }
+static void redo_tab(Tab *t) { undo_redo(t, true); }
+static void select_all_tab(Tab *t) { set_single(t, 0, buf_len(&tab_doc(t)->buf)); }
+static void indent_tab(Tab *t) { indent_lines(t, false); }
+static void outdent_tab(Tab *t) { indent_lines(t, true); }
+static void cursor_above_tab(Tab *t) { add_cursor_vertical(t, false); }
+static void cursor_below_tab(Tab *t) { add_cursor_vertical(t, true); }
+
+static void cmd_undo(void) { with_tab(undo_tab); }
+static void cmd_redo(void) { with_tab(redo_tab); }
+static void cmd_select_all(void) { with_tab(select_all_tab); }
+static void cmd_comment(void) { with_tab(toggle_comment); }
+static void cmd_indent(void) { with_tab(indent_tab); }
+static void cmd_outdent(void) { with_tab(outdent_tab); }
+static void cmd_cursor_above(void) { with_tab(cursor_above_tab); }
+static void cmd_cursor_below(void) { with_tab(cursor_below_tab); }
+static void cmd_next_occurrence(void) { with_tab(select_next_occurrence); }
+static void cmd_bracket(void) { with_tab(jump_to_bracket); }
+static void cmd_find(void) { A.find.replace = false; open_find(); }
+static void cmd_replace(void) { open_replace(); }
+static void cmd_close_tab(void) { close_focused_tab(); }
+static void cmd_theme_classic(void) { A.theme = &theme_classic; }
+static void cmd_theme_phosphor(void) { A.theme = &theme_phosphor; }
+static void cmd_line_numbers(void) { A.line_numbers = !A.line_numbers; }
+static void cmd_focus_explorer(void) { toggle_explorer_focus(); }
+static void cmd_refresh(void) { explorer_refresh(); }
+static void cmd_font_bigger(void) { render_set_step(render_step() + 1); }
+static void cmd_font_smaller(void) { render_set_step(render_step() - 1); }
+static void cmd_font_default(void) { render_set_step(render_default_step(plat_display_scale())); }
+static void cmd_fullscreen(void) { plat_toggle_fullscreen(); }
+static void cmd_quit(void) { A.quit = true; }
+
+static void cmd_toggle_explorer(void)
+{
+    A.sidebar = !A.sidebar;
+    if (!A.sidebar && A.focus < 0)
+        focus_pane(A.last_pane);
+}
+
+static void set_split(int mode)
+{
+    for (int i = 0; i < 3 && A.split != mode; i++)
+        cycle_split();
+}
+
+static void cmd_split_side(void) { set_split(SPLIT_SIDE); }
+static void cmd_split_stack(void) { set_split(SPLIT_STACK); }
+static void cmd_split_none(void) { set_split(SPLIT_NONE); }
+
+static const Command *commands(int *n)
+{
+    static const Command list[] = {
+        { "File: Open File...",              "Ctrl+P",         cmd_quick_open },
+        { "File: New File...",               "Ctrl+N",         cmd_new_file },
+        { "File: New Folder...",             "Ctrl+Shift+N",   cmd_new_folder },
+        { "File: Save",                      "Ctrl+S",         cmd_save },
+        { "File: Save As...",                "Ctrl+Shift+S",   cmd_save_as },
+        { "File: Save All",                  "",               cmd_save_all },
+        { "File: Reload from Disk",          "",               cmd_reload },
+        { "File: Close Tab",                 "Ctrl+W",         cmd_close_tab },
+        { "File: Rename (explorer)...",      "F2",             cmd_rename },
+        { "File: Delete (explorer)...",      "Delete",         cmd_delete },
+        { "File: Refresh Explorer",          "F5",             cmd_refresh },
+        { "File: Quit",                      "Alt+F4",         cmd_quit },
+        { "Edit: Undo",                      "Ctrl+Z",         cmd_undo },
+        { "Edit: Redo",                      "Ctrl+Y",         cmd_redo },
+        { "Edit: Select All",                "Ctrl+A",         cmd_select_all },
+        { "Edit: Toggle Comment",            "Ctrl+/",         cmd_comment },
+        { "Edit: Indent Lines",              "Tab",            cmd_indent },
+        { "Edit: Outdent Lines",             "Shift+Tab",      cmd_outdent },
+        { "Edit: Add Cursor Above",          "Ctrl+Alt+Up",    cmd_cursor_above },
+        { "Edit: Add Cursor Below",          "Ctrl+Alt+Down",  cmd_cursor_below },
+        { "Edit: Select Next Occurrence",    "Ctrl+D",         cmd_next_occurrence },
+        { "Search: Find",                    "Ctrl+F",         cmd_find },
+        { "Search: Replace",                 "Ctrl+H",         cmd_replace },
+        { "Go: Go to Line...",               "Ctrl+G",         cmd_goto_line },
+        { "Go: Matching Bracket",            "Ctrl+Shift+\\",  cmd_bracket },
+        { "View: Theme Classic (blue)",      "Ctrl+T",         cmd_theme_classic },
+        { "View: Theme Phosphor (green)",    "Ctrl+T",         cmd_theme_phosphor },
+        { "View: Toggle Line Numbers",       "Ctrl+Shift+L",   cmd_line_numbers },
+        { "View: Toggle Explorer",           "Ctrl+B",         cmd_toggle_explorer },
+        { "View: Focus Explorer / Editor",   "Ctrl+E",         cmd_focus_explorer },
+        { "View: Split Side by Side",        "Ctrl+\\",        cmd_split_side },
+        { "View: Split Stacked",             "Ctrl+\\",        cmd_split_stack },
+        { "View: Single Pane",               "Ctrl+\\",        cmd_split_none },
+        { "View: Bigger Font",               "Ctrl+=",         cmd_font_bigger },
+        { "View: Smaller Font",              "Ctrl+-",         cmd_font_smaller },
+        { "View: Default Font Size",         "Ctrl+0",         cmd_font_default },
+        { "View: Fullscreen",                "Alt+Enter",      cmd_fullscreen },
+    };
+    *n = (int)(sizeof list / sizeof list[0]);
+    return list;
+}
+
 static bool handle_global_key(int key, unsigned mods)
 {
     bool ctrl = mods & MOD_CTRL, shift = mods & MOD_SHIFT, alt = mods & MOD_ALT;
@@ -2409,6 +3434,10 @@ static bool handle_global_key(int key, unsigned mods)
     }
     if (key == KEY_F3 && !ctrl && !alt) {
         find_next(!shift);
+        return true;
+    }
+    if (key == KEY_F1 && !ctrl && !alt) { /* F1, as in Turbo: everything cedit can do */
+        cmd_palette();
         return true;
     }
     if (!ctrl || alt) /* Ctrl+Alt is AltGr on many keyboards: that's typing, not a shortcut */
@@ -2456,8 +3485,28 @@ static bool handle_global_key(int key, unsigned mods)
         }
         return true;
     case 's':
-        if (t)
+        if (shift)
+            cmd_save_as();
+        else if (t)
             save_doc(tab_doc(t));
+        return true;
+    case 'p':
+        if (shift)
+            cmd_palette();
+        else
+            cmd_quick_open();
+        return true;
+    case 'o':
+        cmd_quick_open();
+        return true;
+    case 'n':
+        if (shift)
+            cmd_new_folder();
+        else
+            cmd_new_file();
+        return true;
+    case 'g':
+        cmd_goto_line();
         return true;
     case 'w':
         close_focused_tab();
@@ -2505,7 +3554,11 @@ static bool handle_global_key(int key, unsigned mods)
         ac_update(true);
         return true;
     case 'f':
+        A.find.replace = false;
         open_find();
+        return true;
+    case 'h':
+        open_replace();
         return true;
     case '/':
         toggle_comment(t);
@@ -2539,6 +3592,8 @@ static void handle_explorer_key(int key)
             A.side_sel = explorer_parent(A.side_sel);
         break;
     case KEY_F5:        explorer_refresh(); break;
+    case KEY_F2:        cmd_rename(); break;
+    case KEY_DELETE:    cmd_delete(); break;
     case KEY_ESCAPE:    focus_pane(A.last_pane); break;
     default: return;
     }
@@ -2630,12 +3685,31 @@ static void handle_editor_key(int key, unsigned mods)
     int page = p->body_h > 1 ? p->body_h - 1 : 1;
 
     /* keys for the find field */
-    if (A.find.open && A.find.focused && A.find.pane == A.focus && !ctrl) {
-        switch (key) {
-        case KEY_ENTER:     find_next(!shift); return;
-        case KEY_BACKSPACE: find_backspace(); return;
-        case KEY_ESCAPE:    A.find.open = false; return;
-        default: break;
+    if (A.find.open && A.find.focused && A.find.pane == A.focus) {
+        if (ctrl && !alt && key == KEY_ENTER) { /* Ctrl+Enter: replace all */
+            if (A.find.replace)
+                replace_all();
+            return;
+        }
+        if (!ctrl) {
+            A.find.status[0] = '\0';
+            switch (key) {
+            case KEY_ENTER:
+                if (A.find.field == 1 && !shift)
+                    replace_one();
+                else
+                    find_next(!shift);
+                return;
+            case KEY_TAB: /* switch between Find and With */
+                if (A.find.replace) {
+                    A.find.field ^= 1;
+                    A.find.fresh = false;
+                }
+                return;
+            case KEY_BACKSPACE: find_backspace(); return;
+            case KEY_ESCAPE:    A.find.open = false; return;
+            default: break;
+            }
         }
     }
 
@@ -2962,6 +4036,13 @@ bool app_handle(const Event *ev)
             bool ctrl_space = ev->key == ' ' && (ev->mods & MOD_CTRL);
             bool ac_was_open = AC.open;
             AC.eat_space = false;
+            if (D.kind) { /* a dialog is open: it gets the keys */
+                if (ev->key == KEY_ENTER && (ev->mods & MOD_ALT))
+                    plat_toggle_fullscreen();
+                else
+                    dlg_key(ev->key, ev->mods);
+                break;
+            }
             if (A.focus >= 0 && ac_key(ev->key, ev->mods))
                 break;
             if (!handle_global_key(ev->key, ev->mods)) {
@@ -2986,6 +4067,10 @@ bool app_handle(const Event *ev)
             break;
         }
         AC.eat_space = false;
+        if (D.kind) {
+            dlg_type(ev->text);
+            break;
+        }
         if (A.focus >= 0 && A.find.open && A.find.focused && A.find.pane == A.focus) {
             find_type(ev->text);
         } else if (A.focus >= 0 && focused_tab()) {
@@ -3003,10 +4088,21 @@ bool app_handle(const Event *ev)
         A.win_focused = ev->focused;
         if (!ev->focused)
             ac_close();
+        else if (!D.kind)
+            check_disk_changes();
         A.blink_epoch = plat_ticks_ms();
         break;
     case EV_MOUSE_DOWN:
         ac_close();
+        if (D.kind) {
+            int cx, cy;
+            pixel_to_cell(ev->x, ev->y, &cx, &cy);
+            if (ev->button == MOUSE_LEFT && cy >= D.list_y && cy < D.list_y + D.list_rows)
+                dlg_click(cx, cy, ev->clicks);
+            else
+                dlg_close(); /* clicking outside closes it */
+            break;
+        }
         handle_click(ev);
         break;
     case EV_MOUSE_UP:
@@ -3050,6 +4146,11 @@ bool app_handle(const Event *ev)
     }
     default:
         break;
+    }
+    if (A.quit) {
+        A.quit = false;
+        if (confirm_quit())
+            return false;
     }
     return true;
 }

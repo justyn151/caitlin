@@ -22,6 +22,9 @@ keys you already know (Ctrl+S, Ctrl+C, Ctrl+Z…), and runs on Windows, Linux an
 - **C comfort**: auto-indent after `{`, `}` lines up with its `{`, matching bracket
   highlight and jump, toggle comment, indent/outdent selected lines, smart Home,
   Backspace removes a whole indent level, Tab follows the file's tabs-or-spaces style.
+- **Command palette** (Ctrl+Shift+P or F1) with every command, **quick open** (Ctrl+P),
+  Go to Line, Save As, Replace, and new/rename/delete in the explorer, in Turbo-style
+  dialogs with drop shadows.
 - **Word completion**: suggests words from your open files (plus C keywords and common
   library names) as you type; Tab or Enter accepts.
 - **Multiple cursors**: Ctrl+D (next occurrence), Alt+click, Ctrl+Alt+Up/Down.
@@ -65,10 +68,16 @@ You can also drop files onto the window.
 | Key | Action |
 |---|---|
 | Ctrl+S / Ctrl+W | Save / close tab |
+| Ctrl+Shift+S | Save As |
+| Ctrl+P (or Ctrl+O) | Open a file by name |
+| Ctrl+Shift+P (or F1) | Command palette: every command, searchable |
+| Ctrl+N / Ctrl+Shift+N | New file / new folder |
+| Ctrl+G | Go to line |
 | Ctrl+Z / Ctrl+Y | Undo / redo |
 | Ctrl+X / C / V / A | Cut / copy / paste / select all (no selection: whole line) |
 | Shift + movement keys | Select |
 | Ctrl+F, F3 / Shift+F3 | Find, next / previous match |
+| Ctrl+H | Replace (Enter: one, Ctrl+Enter: all) |
 | Ctrl+D | Select word, then add the next occurrence as a new cursor |
 | Ctrl+Alt+Up / Down, Alt+click | Add a cursor |
 | Esc | Close find / back to one cursor / clear selection |
@@ -91,13 +100,13 @@ You can also drop files onto the window.
 | Alt+Enter | Fullscreen |
 
 In the explorer: arrows to move, Enter or Right to open, Left to close a folder or go to
-its parent, F5 to refresh. One click opens a folder, a double-click opens a file.
+its parent, F2 to rename, Delete to delete, F5 to refresh. One click opens a folder, a
+double-click opens a file. Files changed by other programs reload when you switch back to
+cedit.
 
 ## Status
 
-Working and used daily, still growing. Next up: a command palette, quick open and
-Turbo-style dialogs (Save As, Find/Replace, Go to Line), then
-build integration (F9 runs `make` and jumps to errors). See [PLAN.md](PLAN.md) for the full
+Working and used daily, still growing. Next up: build integration (F9 runs `make` and jumps to errors). See [PLAN.md](PLAN.md) for the full
 plan.
 
 ## Third-party

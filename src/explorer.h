@@ -22,5 +22,7 @@ void explorer_set_expanded(int i, bool expanded);
 int explorer_parent(int i);         /* row of the parent folder, or -1 */
 /* Re-reads every expanded folder (keeps what was expanded). */
 void explorer_refresh(void);
+/* Row showing path, or -1 (only visible rows). */
+int explorer_find(const char *path);
 
 #endif

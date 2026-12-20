@@ -164,4 +164,14 @@ typedef struct {
 int plat_list_dir(const char *path, DirEntry **out);
 void plat_free_dir(DirEntry *entries, int count);
 
+/* Last modification time (any unit, only compared), or 0 if the file is missing. */
+int64_t plat_file_mtime(const char *path);
+bool plat_path_exists(const char *path);
+bool plat_make_dir(const char *path);
+bool plat_rename(const char *from, const char *to);
+/* Deletes a file, or a folder and everything in it. */
+bool plat_remove(const char *path);
+/* Why the last of the calls above failed. */
+const char *plat_last_error(void);
+
 #endif
