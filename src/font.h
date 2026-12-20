@@ -2,6 +2,7 @@
 #ifndef CEDIT_FONT_H
 #define CEDIT_FONT_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 typedef struct {
