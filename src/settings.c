@@ -1,16 +1,15 @@
-/* settings.c - load/save settings.ini. */
+/* settings.c - load/save settings.ini and projects.ini. */
 #include "settings.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-static char *settings_path(void)
+static char *config_file(const char *name)
 {
     char *dir = plat_config_dir();
     if (!dir)
         return NULL;
-    const char *name = "settings.ini";
     char *p = malloc(strlen(dir) + strlen(name) + 1);
     if (p) {
         strcpy(p, dir);
@@ -25,7 +24,7 @@ void settings_load(Settings *s)
     memset(s, 0, sizeof *s);
     s->line_numbers = -1;
 
-    char *path = settings_path();
+    char *path = config_file("settings.ini");
     char *text = NULL;
     size_t len = 0;
     if (!path || plat_read_file(path, &text, &len) != FILE_OK) {
@@ -62,7 +61,7 @@ void settings_load(Settings *s)
 
 void settings_save(const Settings *s)
 {
-    char *path = settings_path();
+    char *path = config_file("settings.ini");
     if (!path)
         return;
 
@@ -77,4 +76,159 @@ void settings_save(const Settings *s)
     if (n > 0 && (size_t)n < sizeof text)
         plat_write_file_atomic(path, text, (size_t)n, err, sizeof err);
     free(path);
+}
+
+/* ---- projects.ini: [folder] headings with key=value lines under them ---- */
+
+/* The line after the next newline, or the end. */
+static char *next_line(char *p)
+{
+    char *nl = strchr(p, '\n');
+    return nl ? nl + 1 : p + strlen(p);
+}
+
+/* Is the line at p the heading "[project]"? */
+static bool is_heading(const char *p, const char *project)
+{
+    size_t n = strlen(project);
+    if (p[0] != '[' || strncmp(p + 1, project, n) != 0 || p[1 + n] != ']')
+        return false;
+    const char *e = p + 2 + n;
+    while (*e == ' ' || *e == '\r')
+        e++;
+    return *e == '\n' || *e == '\0';
+}
+
+/* Is the line at p "key=..."? Returns the value's start, or NULL. */
+static char *key_value(char *p, const char *key)
+{
+    size_t n = strlen(key);
+    return strncmp(p, key, n) == 0 && p[n] == '=' ? p + n + 1 : NULL;
+}
+
+static bool find_section_at(char *text, const char *project, char **head, char **body, char **end);
+
+/* Finds the project's section: *body = its first line, *end = the next heading (or the end). */
+static bool find_section(char *text, const char *project, char **body, char **end)
+{
+    return find_section_at(text, project, NULL, body, end);
+}
+
+static bool find_section_at(char *text, const char *project, char **head, char **body, char **end)
+{
+    for (char *p = text; *p; p = next_line(p)) {
+        if (!is_heading(p, project))
+            continue;
+        if (head)
+            *head = p;
+        *body = next_line(p);
+        char *q = *body;
+        while (*q && *q != '[')
+            q = next_line(q);
+        *end = q;
+        return true;
+    }
+    return false;
+}
+
+char *settings_project_get(const char *project, const char *key)
+{
+    char *path = config_file("projects.ini"), *text = NULL, *out = NULL;
+    size_t len;
+    if (!path || plat_read_file(path, &text, &len) != FILE_OK) {
+        free(path);
+        return NULL;
+    }
+    char *body, *end;
+    if (find_section(text, project, &body, &end))
+        for (char *p = body; p < end; p = next_line(p)) {
+            char *v = key_value(p, key);
+            if (!v)
+                continue;
+            size_t n = strcspn(v, "\r\n");
+            out = malloc(n + 1);
+            if (out) {
+                memcpy(out, v, n);
+                out[n] = '\0';
+            }
+            break;
+        }
+    free(text);
+    free(path);
+    return out;
+}
+
+bool settings_project_set(const char *project, const char *key, const char *value)
+{
+    char *path = config_file("projects.ini"), *text = NULL;
+    size_t len = 0;
+    if (!path)
+        return false;
+    if (plat_read_file(path, &text, &len) != FILE_OK) {
+        text = calloc(1, 1);
+        len = 0;
+    }
+    size_t cap = len + strlen(project) + strlen(key) + (value ? strlen(value) : 0) + 64;
+    char *out = text ? malloc(cap) : NULL;
+    if (!out) {
+        free(text);
+        free(path);
+        return false;
+    }
+
+    /* everything before the key, the new key line, everything after it */
+    size_t n = 0;
+    char *body, *end;
+    if (find_section(text, project, &body, &end)) {
+        char *at = end, *skip = end; /* where the key goes, and where the copy resumes */
+        for (char *p = body; p < end; p = next_line(p))
+            if (key_value(p, key)) {
+                at = p;
+                skip = next_line(p);
+                break;
+            }
+        if (at == end) { /* new key: after the section's last non-blank line */
+            while (at > body && (at[-1] == '\n' || at[-1] == '\r') && at - 1 > body &&
+                   (at[-2] == '\n' || at[-2] == '\r'))
+                at--;
+            skip = at;
+        }
+        memcpy(out, text, (size_t)(at - text));
+        n = (size_t)(at - text);
+        if (n > 0 && out[n - 1] != '\n')
+            out[n++] = '\n';
+        if (value)
+            n += (size_t)sprintf(out + n, "%s=%s\n", key, value);
+        size_t rest = strlen(skip);
+        memcpy(out + n, skip, rest);
+        n += rest;
+    } else if (value) {
+        memcpy(out, text, len);
+        n = len;
+        if (n > 0 && out[n - 1] != '\n')
+            out[n++] = '\n';
+        n += (size_t)sprintf(out + n, "%s[%s]\n%s=%s\n", n > 0 ? "\n" : "", project, key, value);
+    } else {
+        free(out);
+        free(text);
+        free(path);
+        return true; /* nothing to remove */
+    }
+
+    if (!value) { /* drop the heading of a section left empty */
+        out[n] = '\0';
+        char *head;
+        if (find_section_at(out, project, &head, &body, &end) &&
+            strspn(body, " \r\n") >= (size_t)(end - body)) {
+            memmove(head, end, strlen(end) + 1);
+            n = strlen(out);
+        }
+    }
+
+    char err[256];
+    bool ok = plat_write_file_atomic(path, out, n, err, sizeof err);
+    free(out);
+    free(text);
+    free(path);
+    return ok;
 }

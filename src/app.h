@@ -27,4 +27,10 @@ uint32_t app_clear_color(void);
  * (cursor blink), or -1 to sleep until the next event. */
 int app_timeout_ms(void);
 
+/* Collects output of a running build or program. Returns true if the screen
+ * changed. Call it whenever the event loop wakes up. */
+bool app_poll(void);
+/* Is a build or program running? */
+bool app_running(void);
+
 #endif

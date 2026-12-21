@@ -95,6 +95,8 @@ test:
 	./build/tests/test_buffer$(EXE)
 	$(CC) -std=c11 -Wall -Wextra -g -O1 tests/test_undo.c src/doc.c src/buffer.c src/syntax.c src/fileio.c -o build/tests/test_undo$(EXE)
 	./build/tests/test_undo$(EXE)
+	$(CC) -std=c11 -Wall -Wextra -g -O1 tests/test_build.c src/build.c src/process.c -o build/tests/test_build$(EXE)
+	./build/tests/test_build$(EXE)
 
 # Regenerate src/font_data.c from the TTFs in fonts/ (only needed when fonts change).
 fonts:

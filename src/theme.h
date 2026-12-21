@@ -30,6 +30,9 @@ typedef struct {
 
     /* dialogs (palette, prompts) */
     uint32_t dialog_bg, dialog_fg;
+
+    /* output panel: compiler errors and warnings */
+    uint32_t error, warning;
 } Theme;
 
 extern const Theme theme_classic;

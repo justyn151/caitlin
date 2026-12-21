@@ -258,7 +258,11 @@ Optional CRT effect (scanlines/glow) at the very end, off by default.
 | Shift+Tab | Outdent the lines under the cursors | ✓ |
 | Ctrl+Shift+\ | Jump to the matching bracket (the bracket and its partner are highlighted) | ✓ |
 | Ctrl+Shift+P, F1 | Command palette: every command, fuzzy search, shows its key | ✓ |
-| F9 / Ctrl+F9 | Build / Build & run | M6 |
+| F9 | Build (saves all files first); while something runs: stop | ✓ |
+| Ctrl+F9 | Build, then run the program if the build worked | ✓ |
+| F8 / Shift+F8 | Next / previous error or warning: opens the file at the line and column | ✓ |
+| Ctrl+J | Output panel: show and focus; in the panel, hide it | ✓ |
+| Output panel: arrows, Enter, Esc, Ctrl+C | Move / jump to the error / back to the editor / copy the line | ✓ |
 
 Mouse: click focuses a pane/explorer and places the cursor, drag selects, Shift+click extends,
 double-click selects a word, triple-click a line, **Alt+click adds a cursor**, click a tab
@@ -296,9 +300,14 @@ blinking at 530 ms while the window has focus, steady when it doesn't.
       Replace in the find box, explorer new/rename/delete, files changed by other programs
       reload when cedit gets focus back (asks if there are unsaved changes; Undo restores).
       Yes/no prompts still use the system message box (Turbo-style versions later).
-- [ ] **M6 — Build integration** ← next: F9 runs `make` (configurable), output panel, parse
-      `file:line:col` errors, Enter jumps to the error.
-- [ ] **M7 — Polish**: config file (theme, font, tab width, line numbers, keys), session restore,
+- [x] **M6 — Build integration**: F9 builds, Ctrl+F9 builds and runs, in the background with
+      output streaming into a panel under the panes (resizable, Ctrl+J). Commands per project
+      (palette: Set Build / Run Command, stored in projects.ini) with $file $name $dir;
+      defaults: `make` if there is a Makefile, else gcc/g++ on the current file; run: `make
+      run` if the Makefile has it, else the built program. gcc/clang/ld/make messages are
+      parsed (also through `make -C`), F8 / Enter / double-click jump to them. Saves all
+      files first; F9 again stops (the whole process tree). Programs get no keyboard input.
+- [ ] **M7 — Polish** ← next: config file (theme, font, tab width, line numbers, keys), session restore,
       recent files, large-file performance, swap-file crash recovery, optional terminal
       backend, optional CRT effect.
 

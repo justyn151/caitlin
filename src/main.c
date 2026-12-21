@@ -102,8 +102,9 @@ int main(int argc, char **argv)
     /* Test hooks (debug builds only), applied in this order:
      *   CEDIT_TYPE="text"  type into the focused pane; \n = Enter, and key names
      *                      in braces: {left} {right} {up} {down} {home} {end}
-     *                      {pgup} {pgdn} {bs} {del} {tab} {ins} {esc} {f3} {f5} or one
+     *                      {pgup} {pgdn} {bs} {del} {tab} {ins} {esc} {f1}..{f9} or one
      *                      character; prefixes c- s- a- = Ctrl, Shift, Alt: {c-s-z}, {lb} {rb} type { }
+     *                      {wait} waits for a build or program to finish
      *   CEDIT_KEYS="tl\"   press Ctrl+<key> for each char (l = Ctrl+Shift+L)
      *   CEDIT_SCREENSHOT=out.png   save the first frame and quit (settings untouched)
      *   CEDIT_DUMP=1       with CEDIT_SCREENSHOT: also print the grid as text */
@@ -112,6 +113,7 @@ int main(int argc, char **argv)
         {"home", KEY_HOME}, {"end", KEY_END}, {"pgup", KEY_PAGE_UP}, {"pgdn", KEY_PAGE_DOWN},
         {"bs", KEY_BACKSPACE}, {"del", KEY_DELETE}, {"tab", KEY_TAB}, {"ins", KEY_INSERT},
         {"enter", KEY_ENTER}, {"esc", KEY_ESCAPE}, {"f1", KEY_F1}, {"f2", KEY_F2}, {"f3", KEY_F3}, {"f5", KEY_F5},
+        {"f8", KEY_F8}, {"f9", KEY_F9},
     };
     const char *typed = getenv("CEDIT_TYPE");
     if (typed)
@@ -138,6 +140,14 @@ int main(int argc, char **argv)
                 app_handle(&tev);
                 continue;
             }
+            if (close - n == 4 && strncmp(n, "wait", 4) == 0) { /* {wait}: until the build ends */
+                uint64_t until = plat_ticks_ms() + 60000;
+                while (app_running() && plat_ticks_ms() < until)
+                    app_poll();
+                app_poll();
+                k = close;
+                continue;
+            }
             if (close - n == 1) /* a single character: {c-z} */
                 tev = (Event){ .type = EV_KEY, .key = (unsigned char)*n, .mods = mods };
             for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
@@ -151,6 +161,7 @@ int main(int argc, char **argv)
             tev.text = one;
         }
         app_handle(&tev);
+        redraw(); /* as the real loop does: layout follows each key */
     }
     const char *keys = getenv("CEDIT_KEYS");
     for (const char *k = keys; k && *k; k++) {
@@ -182,7 +193,8 @@ int main(int argc, char **argv)
     while (running) {
         Event ev;
         if (!plat_wait_event(&ev, app_timeout_ms())) {
-            redraw(); /* timer: cursor blink */
+            app_poll();
+            redraw(); /* timer: cursor blink, build output */
             continue;
         }
 
@@ -196,6 +208,8 @@ int main(int argc, char **argv)
             if (ev.type != EV_MOUSE_MOVE || ev.buttons)
                 dirty = true;
         } while (plat_wait_event(&ev, 0));
+        if (app_poll())
+            dirty = true;
 
         if (running && dirty)
             redraw();

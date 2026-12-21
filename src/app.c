@@ -5,8 +5,10 @@
  * (anchor..head); a plain cursor has anchor == head. Editing commands work on
  * all cursors at once, as one undo step. */
 #include "app.h"
+#include "build.h"
 #include "doc.h"
 #include "explorer.h"
+#include "process.h"
 #include "render.h"
 #include "syntax.h"
 #include "theme.h"
@@ -62,7 +64,7 @@ typedef struct {
 } Pane;
 
 enum { SPLIT_NONE, SPLIT_SIDE, SPLIT_STACK };
-enum { DRAG_NONE, DRAG_SIDEBAR, DRAG_SPLIT, DRAG_SELECT };
+enum { DRAG_NONE, DRAG_SIDEBAR, DRAG_SPLIT, DRAG_SELECT, DRAG_OUTPUT };
 
 static struct {
     char *root;
@@ -123,7 +125,48 @@ static struct {
 
 enum { MARK_SEL = 1, MARK_MATCH = 2, MARK_BRACKET = 4 };
 
+/* The output panel under the panes: what F9 (build) and Ctrl+F9 (run) print. */
+#define OUT_MAX_LINES 20000
+#define OUT_MAX_DIRS  16
+enum { OUT_IDLE, OUT_BUILD, OUT_RUN };
+enum { OUTK_CMD = 100, OUTK_DONE, OUTK_FAIL }; /* line kinds besides LOC_* */
+
+typedef struct {
+    char *text;
+    int kind;           /* LOC_* or OUTK_* */
+    char *file;         /* full path, when the line names a place in a file */
+    long line, col;
+} OutLine;
+
+static struct {
+    bool open, focused;
+    int h;              /* rows with the frame, 0 = automatic */
+    Rect rect;
+    OutLine *lines;
+    int n, cap;
+    int sel, top, left; /* sel -1 = none */
+    bool tail;          /* keep the newest line in view */
+    bool follow;        /* scroll to the selection at the next draw */
+
+    Proc *proc;
+    int phase;          /* OUT_*: what is running */
+    int shown;          /* OUT_BUILD or OUT_RUN: what the panel shows */
+    bool run_after;     /* Ctrl+F9: run once the build succeeds */
+    bool stopped;
+    uint64_t started;
+    char *dirs[OUT_MAX_DIRS]; /* make's "Entering directory" folders */
+    int ndirs;
+    char *partial;      /* output after the last newline */
+    size_t plen, pcap;
+    int errors, warnings;
+    char status[96];    /* in the top border */
+
+    char *build_cmd, *run_cmd; /* this project's commands, NULL = default */
+} O;
+
 static void dlg_close(void);
+static void draw_output(Screen *s);
+static void out_clear(void);
 
 /* ---- small helpers -------------------------------------------------------------- */
 
@@ -218,8 +261,7 @@ static int col_of(Doc *d, size_t pos)
     const char *text;
     get_line(d, line, &text);
     const char *p = text, *end = text + (pos - buf_line_start(&d->buf, line));
-    int col = 0;
-    while (p < end)
+    int col = 0;    while (p < end)
         col = advance_col(col, utf8_next(&p, end));
     return col;
 }
@@ -1934,6 +1976,11 @@ bool app_init(const char *root, int nfiles, char **files)
         A.root[--rl] = '\0';
     if (!explorer_init(A.root))
         return false;
+    memset(&O, 0, sizeof O);
+    O.sel = -1;
+    O.tail = true;
+    O.build_cmd = settings_project_get(A.root, "build");
+    O.run_cmd = settings_project_get(A.root, "run");
 
     for (int i = 0; i < nfiles; i++) {
         int doc = open_doc(files[i]);
@@ -1956,6 +2003,14 @@ void app_shutdown(void)
             free(A.panes[p].tabs[i].curs);
     for (int i = 0; i < MAX_DOCS; i++)
         doc_close(A.docs[i]);
+    proc_free(O.proc);
+    O.proc = NULL;
+    out_clear();
+    free(O.lines);
+    free(O.partial);
+    free(O.build_cmd);
+    free(O.run_cmd);
+    memset(&O, 0, sizeof O);
     explorer_free();
     free(A.root);
     free(A.line);
@@ -2415,6 +2470,15 @@ void app_draw(Screen *s)
     }
 
     Rect area = { x, 0, s->cols - x, s->rows };
+    O.rect = (Rect){ 0, 0, 0, 0 };
+    if (O.open && s->rows >= MIN_PANE_ROWS + 3) {
+        int oh = O.h ? O.h : clampi(s->rows * 3 / 10, 6, 14);
+        oh = clampi(oh, 3, s->rows - MIN_PANE_ROWS);
+        O.rect = (Rect){ x, s->rows - oh, area.w, oh };
+        area.h -= oh;
+    } else if (O.focused) {
+        O.focused = false; /* no room for the panel */
+    }
     A.area = area;
     if (A.split == SPLIT_SIDE) {
         int w0 = clampi((int)((float)area.w * A.split_frac + 0.5f), MIN_PANE_COLS,
@@ -2431,7 +2495,9 @@ void app_draw(Screen *s)
     }
 
     for (int i = 0; i < pane_count(); i++)
-        draw_pane(s, i, A.focus == i);
+        draw_pane(s, i, A.focus == i && !O.focused);
+    if (O.rect.h > 0)
+        draw_output(s);
     draw_dialog(s);
 }
 
@@ -2442,6 +2508,7 @@ static void focus_pane(int i)
     if (i >= 0 && i < pane_count()) {
         A.focus = i;
         A.last_pane = i;
+        O.focused = false;
     }
 }
 
@@ -2508,6 +2575,10 @@ static void close_focused_tab(void)
 static void resize_key(int key)
 {
     int d = (key == KEY_LEFT || key == KEY_UP) ? -1 : 1;
+    if (O.focused && O.rect.h > 0 && (key == KEY_UP || key == KEY_DOWN)) {
+        O.h = clampi(O.rect.h - d, 3, A.rows - MIN_PANE_ROWS); /* Up grows the panel */
+        return;
+    }
     if (key == KEY_LEFT || key == KEY_RIGHT) {
         if (A.split == SPLIT_SIDE && A.focus >= 0 && A.area.w > 0) {
             int w0 = clampi(A.panes[0].rect.w + d, MIN_PANE_COLS, A.area.w - MIN_PANE_COLS);
@@ -2562,12 +2633,14 @@ static void toggle_explorer_focus(void)
         A.sidebar = true;
         A.focus = -1;
         A.side_follow = true;
+        O.focused = false;
     }
 }
 
 /* ---- dialogs: command palette, quick open, prompts ------------------------------------ */
 
-enum { DLG_NONE, DLG_PALETTE, DLG_QUICKOPEN, DLG_GOTO, DLG_SAVEAS, DLG_NEWFILE, DLG_NEWFOLDER, DLG_RENAME };
+enum { DLG_NONE, DLG_PALETTE, DLG_QUICKOPEN, DLG_GOTO, DLG_SAVEAS, DLG_NEWFILE, DLG_NEWFOLDER, DLG_RENAME,
+       DLG_BUILDCMD, DLG_RUNCMD };
 
 #define DLG_ROWS      14
 #define DLG_TEXT      1024
@@ -2721,6 +2794,7 @@ static int fuzzy_score(const char *s, const char *q)
 }
 
 static const Command *commands(int *n);
+static void out_set_command(bool run, const char *cmd);
 
 typedef struct {
     int idx, score;
@@ -2900,6 +2974,12 @@ static void dlg_accept(void)
             Pane *p = focused_pane();
             t->top = li > (size_t)(p->body_h / 2) ? li - (size_t)(p->body_h / 2) : 0;
         }
+        dlg_close();
+        return;
+    }
+
+    if (kind == DLG_BUILDCMD || kind == DLG_RUNCMD) {
+        out_set_command(kind == DLG_RUNCMD, D.text);
         dlg_close();
         return;
     }
@@ -3139,6 +3219,552 @@ static void draw_dialog(Screen *s)
     }
     if (D.hint[0])
         screen_text(s, x + 2, y + h - 2, w - 4, D.hint, t->dialog_fg, t->dialog_bg, 0);
+}
+
+/* ---- output panel: build (F9), build and run (Ctrl+F9), errors (F8) --------------------- */
+
+#ifdef _WIN32
+#define ON_WINDOWS true
+#else
+#define ON_WINDOWS false
+#endif
+
+static void out_clear(void)
+{
+    for (int i = 0; i < O.n; i++) {
+        free(O.lines[i].text);
+        free(O.lines[i].file);
+    }
+    for (int i = 0; i < O.ndirs; i++)
+        free(O.dirs[i]);
+    O.n = O.ndirs = 0;
+    O.plen = 0;
+    O.sel = -1;
+    O.top = O.left = 0;
+    O.tail = true;
+    O.errors = O.warnings = 0;
+}
+
+/* A file named in the output; relative names are relative to the folder make is in. */
+static char *out_resolve(const char *name, size_t n)
+{
+    char *f = malloc(n + 1);
+    if (!f)
+        return NULL;
+    memcpy(f, name, n);
+    f[n] = '\0';
+    if (path_is_absolute(f))
+        return f;
+    char *p = path_join(O.ndirs ? O.dirs[O.ndirs - 1] : A.root, f);
+    free(f);
+    return p;
+}
+
+static void out_add(const char *s, size_t n, int kind)
+{
+    char *text = build_clean_line(s, n);
+    if (!text)
+        return;
+    if (O.n == OUT_MAX_LINES) { /* a program printing forever: drop the oldest lines */
+        int drop = OUT_MAX_LINES / 10;
+        for (int i = 0; i < drop; i++) {
+            free(O.lines[i].text);
+            free(O.lines[i].file);
+        }
+        memmove(O.lines, O.lines + drop, (size_t)(O.n - drop) * sizeof *O.lines);
+        O.n -= drop;
+        O.sel = O.sel >= drop ? O.sel - drop : -1;
+        O.top = O.top >= drop ? O.top - drop : 0;
+    }
+    if (O.n == O.cap) {
+        int cap = O.cap ? O.cap * 2 : 256;
+        OutLine *nl = realloc(O.lines, (size_t)cap * sizeof *nl);
+        if (!nl) {
+            free(text);
+            return;
+        }
+        O.lines = nl;
+        O.cap = cap;
+    }
+
+    OutLine l = { text, kind, NULL, 0, 0 };
+    if (kind == LOC_NONE) {
+        const char *dir;
+        size_t dn;
+        int md = build_make_dir(text, &dir, &dn);
+        BuildLoc loc;
+        if (md > 0 && O.ndirs < OUT_MAX_DIRS) {
+            char *d = malloc(dn + 1);
+            if (d) {
+                memcpy(d, dir, dn);
+                d[dn] = '\0';
+                O.dirs[O.ndirs++] = d;
+            }
+        } else if (md < 0 && O.ndirs > 0) {
+            free(O.dirs[--O.ndirs]);
+        } else if (md == 0 && build_parse(text, &loc)) {
+            l.kind = loc.kind;
+            l.file = out_resolve(text + loc.file, loc.file_len);
+            l.line = loc.line;
+            l.col = loc.col;
+            O.errors += loc.kind == LOC_ERROR;
+            O.warnings += loc.kind == LOC_WARNING;
+        }
+    }
+    O.lines[O.n++] = l;
+}
+
+static void out_add_str(const char *s, int kind)
+{
+    out_add(s, strlen(s), kind);
+}
+
+/* Output arrives in pieces: split it into lines. */
+static void out_feed(const char *buf, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        if (buf[i] == '\n' || O.plen >= 65536) { /* very long lines are cut */
+            out_add(O.partial, O.plen, LOC_NONE);
+            O.plen = 0;
+            if (buf[i] == '\n')
+                continue;
+        }
+        if (O.plen == O.pcap) {
+            size_t cap = O.pcap ? O.pcap * 2 : 256;
+            char *np = realloc(O.partial, cap);
+            if (!np)
+                continue;
+            O.partial = np;
+            O.pcap = cap;
+        }
+        O.partial[O.plen++] = buf[i];
+    }
+}
+
+/* ---- the commands to run ---- */
+
+static const char *makefile_name(void)
+{
+    static const char *names[] = { "GNUmakefile", "makefile", "Makefile" };
+    for (int i = 0; i < 3; i++) {
+        char *p = path_join(A.root, names[i]);
+        bool found = p && plat_path_exists(p) && !plat_is_dir(p);
+        free(p);
+        if (found)
+            return names[i];
+    }
+    return NULL;
+}
+
+/* Does the makefile have a "target:" rule? */
+static bool makefile_has_target(const char *makefile, const char *target)
+{
+    char *path = path_join(A.root, makefile), *text = NULL;
+    size_t len, tn = strlen(target);
+    bool found = false;
+    if (path && plat_read_file(path, &text, &len) == FILE_OK) {
+        for (char *p = text; *p && !found;) {
+            if (strncmp(p, target, tn) == 0) {
+                const char *q = p + tn;
+                while (*q == ' ' || *q == '\t')
+                    q++;
+                found = *q == ':' && q[1] != '=';
+            }
+            char *nl = strchr(p, '\n');
+            p = nl ? nl + 1 : p + strlen(p);
+        }
+    }
+    free(text);
+    free(path);
+    return found;
+}
+
+/* The file $file stands for: the current file, relative to the explorer folder. */
+static const char *out_file(void)
+{
+    Tab *t = focused_tab();
+    if (!t) {
+        Pane *p = &A.panes[clampi(A.last_pane, 0, pane_count() - 1)];
+        t = p->ntabs ? &p->tabs[p->active] : NULL;
+    }
+    return t ? rel_to_root(tab_doc(t)->path) : NULL;
+}
+
+static bool is_cpp(const char *path)
+{
+    const char *dot = strrchr(path, '.');
+    return dot && (strcmp(dot, ".cpp") == 0 || strcmp(dot, ".cc") == 0 || strcmp(dot, ".cxx") == 0 ||
+                   strcmp(dot, ".C") == 0);
+}
+
+static const char *default_build(void)
+{
+    if (makefile_name())
+        return "make";
+    const char *f = out_file();
+    if (ON_WINDOWS)
+        return f && is_cpp(f) ? "g++ -Wall -g -o $dir\\$name $file" : "gcc -Wall -g -o $dir\\$name $file";
+    return f && is_cpp(f) ? "g++ -Wall -g -o $dir/$name $file" : "gcc -Wall -g -o $dir/$name $file";
+}
+
+static const char *default_run(void)
+{
+    const char *mk = makefile_name();
+    if (mk && makefile_has_target(mk, "run"))
+        return "make run";
+    return ON_WINDOWS ? "$dir\\$name" : "$dir/$name";
+}
+
+static const char *build_command(void) { return O.build_cmd ? O.build_cmd : default_build(); }
+static const char *run_command(void) { return O.run_cmd ? O.run_cmd : default_run(); }
+
+/* From the Build Command / Run Command dialogs; empty means the default. */
+static void out_set_command(bool run, const char *cmd)
+{
+    while (*cmd == ' ')
+        cmd++;
+    size_t n = strlen(cmd);
+    while (n > 0 && cmd[n - 1] == ' ')
+        n--;
+    char **slot = run ? &O.run_cmd : &O.build_cmd;
+    free(*slot);
+    *slot = NULL;
+    const char *def = run ? default_run() : default_build();
+    if (n > 0 && !(strlen(def) == n && strncmp(cmd, def, n) == 0)) {
+        *slot = malloc(n + 1);
+        if (*slot) {
+            memcpy(*slot, cmd, n);
+            (*slot)[n] = '\0';
+        }
+    }
+    if (!settings_project_set(A.root, run ? "run" : "build", *slot))
+        error_box("cedit", "Could not save the command in projects.ini.");
+}
+
+/* ---- running ---- */
+
+static bool out_start(const char *tmpl, int phase)
+{
+    bool needs_file;
+    char *cmd = build_expand(tmpl, out_file(), ON_WINDOWS, &needs_file);
+    O.shown = phase;
+    if (!cmd) {
+        out_add_str(needs_file ? "No file is open: the command uses $file, $name or $dir." : "Out of memory.",
+                    OUTK_FAIL);
+        snprintf(O.status, sizeof O.status, "Nothing to run");
+        return false;
+    }
+    char *head = malloc(strlen(cmd) + 3);
+    if (head) {
+        strcpy(head, "> ");
+        strcat(head, cmd);
+        out_add_str(head, OUTK_CMD);
+        free(head);
+    }
+    char err[512];
+    O.proc = proc_start(cmd, A.root, err, sizeof err);
+    free(cmd);
+    if (!O.proc) {
+        out_add_str(err, OUTK_FAIL);
+        snprintf(O.status, sizeof O.status, "Could not start");
+        return false;
+    }
+    O.phase = phase;
+    O.stopped = false;
+    O.started = plat_ticks_ms();
+    snprintf(O.status, sizeof O.status, "Running...  F9 stops");
+    return true;
+}
+
+static void out_stop(void)
+{
+    if (O.proc) {
+        proc_kill(O.proc);
+        O.stopped = true;
+    }
+}
+
+/* F9 / Ctrl+F9: saves every changed file, then builds (and runs). While
+ * something runs, either key stops it instead. */
+static void out_begin(bool build, bool run)
+{
+    if (O.proc) {
+        out_stop();
+        return;
+    }
+    for (int i = 0; i < MAX_DOCS; i++)
+        if (A.docs[i] && A.docs[i]->modified && !save_doc(A.docs[i]))
+            return;
+    out_clear();
+    O.open = true;
+    O.run_after = build && run;
+    if (build)
+        out_start(build_command(), OUT_BUILD);
+    else
+        out_start(run_command(), OUT_RUN);
+}
+
+static void out_finish(int code)
+{
+    if (O.plen) {
+        out_add(O.partial, O.plen, LOC_NONE);
+        O.plen = 0;
+    }
+    proc_free(O.proc);
+    O.proc = NULL;
+    double secs = (double)(plat_ticks_ms() - O.started) / 1000.0;
+    bool ok = code == 0 && !O.stopped;
+
+    char counts[64] = "";
+    if (O.errors || O.warnings)
+        snprintf(counts, sizeof counts, "%d error%s, %d warning%s", O.errors, O.errors == 1 ? "" : "s",
+                 O.warnings, O.warnings == 1 ? "" : "s");
+    char msg[160];
+    if (O.stopped) {
+        snprintf(msg, sizeof msg, "Stopped (%.1f s)", secs);
+        snprintf(O.status, sizeof O.status, "Stopped");
+    } else if (O.phase == OUT_BUILD) {
+        if (ok)
+            snprintf(msg, sizeof msg, "Build succeeded%s%s (%.1f s)", counts[0] ? ": " : "", counts, secs);
+        else
+            snprintf(msg, sizeof msg, "Build failed%s%s, exit code %d (%.1f s)", counts[0] ? ": " : "", counts,
+                     code, secs);
+        if (counts[0])
+            snprintf(O.status, sizeof O.status, "%s  F8 next", counts);
+        else
+            snprintf(O.status, sizeof O.status, ok ? "Success" : "Failed");
+    } else {
+        snprintf(msg, sizeof msg, "Exited with code %d (%.1f s)", code, secs);
+        snprintf(O.status, sizeof O.status, "Exit code %d", code);
+    }
+    out_add_str(msg, ok ? OUTK_DONE : OUTK_FAIL);
+
+    bool run = O.phase == OUT_BUILD && ok && O.run_after;
+    O.phase = OUT_IDLE;
+    O.stopped = false;
+    if (run)
+        out_start(run_command(), OUT_RUN);
+}
+
+bool app_poll(void)
+{
+    if (!O.proc)
+        return false;
+    char buf[8192];
+    bool changed = false;
+    long r;
+    for (int i = 0; i < 64 && (r = proc_read(O.proc, buf, sizeof buf)) > 0; i++) {
+        out_feed(buf, (size_t)r);
+        changed = true;
+    }
+    int code;
+    if (proc_exited(O.proc, &code)) {
+        /* what it wrote just before exiting */
+        for (int i = 0; i < 64 && (r = proc_read(O.proc, buf, sizeof buf)) > 0; i++)
+            out_feed(buf, (size_t)r);
+        out_finish(code);
+        changed = true;
+    }
+    return changed;
+}
+
+bool app_running(void)
+{
+    return O.proc != NULL;
+}
+
+/* ---- errors ---- */
+
+/* Opens the file a line of output names, at its line and column. */
+static void out_jump(int i)
+{
+    OutLine *l = &O.lines[i];
+    O.sel = i;
+    O.tail = false;
+    O.follow = true;
+    if (!l->file)
+        return;
+    if (!plat_path_exists(l->file)) {
+        snprintf(O.status, sizeof O.status, "Can't find that file");
+        return;
+    }
+    int doc = open_doc(l->file);
+    if (doc < 0)
+        return;
+    int pane = clampi(A.last_pane, 0, pane_count() - 1);
+    open_in_pane(pane, doc);
+    focus_pane(pane);
+    Pane *p = &A.panes[pane];
+    if (!p->ntabs)
+        return;
+    Tab *t = &p->tabs[p->active];
+    Doc *d = tab_doc(t);
+    size_t nl = buf_line_count(&d->buf);
+    size_t li = (size_t)l->line > nl ? nl - 1 : (size_t)l->line - 1;
+    const char *text;
+    size_t len = get_line(d, li, &text);
+    size_t off = l->col > 1 ? ((size_t)l->col - 1 < len ? (size_t)l->col - 1 : len) : 0;
+    size_t pos = buf_line_start(&d->buf, li) + off;
+    set_single(t, pos, pos);
+    t->top = li > (size_t)(p->body_h / 2) ? li - (size_t)(p->body_h / 2) : 0;
+}
+
+/* F8 / Shift+F8: the next or previous error or warning, around the end. */
+static void out_next_error(bool forward)
+{
+    int i = O.sel;
+    for (int k = 0; k < O.n; k++) {
+        i = forward ? (i + 1) % O.n : (i <= 0 ? O.n - 1 : i - 1);
+        if (O.lines[i].file && O.lines[i].kind != LOC_NOTE) {
+            O.open = true;
+            out_jump(i);
+            return;
+        }
+    }
+}
+
+static void out_focus(void)
+{
+    O.open = true;
+    O.focused = true;
+    if (A.focus < 0)
+        A.focus = clampi(A.last_pane, 0, pane_count() - 1);
+    ac_close();
+}
+
+/* Ctrl+J: show the panel and go to it; pressed in the panel, hide it. */
+static void out_toggle(void)
+{
+    if (O.open && O.focused) {
+        O.open = false;
+        focus_pane(A.last_pane);
+    } else {
+        out_focus();
+    }
+}
+
+static void handle_output_key(int key, unsigned mods)
+{
+    int ih = O.rect.h - 2, page = ih > 1 ? ih - 1 : 1;
+    int cur = O.sel >= 0 ? O.sel : (key == KEY_UP || key == KEY_PAGE_UP) ? O.top + ih : O.top - 1;
+    switch (key) {
+    case KEY_UP:        cur--; break;
+    case KEY_DOWN:      cur++; break;
+    case KEY_PAGE_UP:   cur -= page; break;
+    case KEY_PAGE_DOWN: cur += page; break;
+    case KEY_HOME:      cur = 0; break;
+    case KEY_END:       cur = O.n - 1; break;
+    case KEY_LEFT:      O.left = O.left > 8 ? O.left - 8 : 0; return;
+    case KEY_RIGHT:     O.left += 8; return;
+    case KEY_ENTER:
+        if (O.sel >= 0)
+            out_jump(O.sel);
+        return;
+    case KEY_ESCAPE:
+        focus_pane(A.last_pane);
+        return;
+    default:
+        return;
+    }
+    (void)mods;
+    if (O.n == 0)
+        return;
+    O.sel = clampi(cur, 0, O.n - 1);
+    O.tail = O.sel == O.n - 1;
+    O.follow = true;
+}
+
+static uint32_t out_color(int kind, uint8_t *attr)
+{
+    const Theme *t = A.theme;
+    *attr = 0;
+    switch (kind) {
+    case LOC_ERROR:   *attr = ATTR_BOLD; return t->error;
+    case OUTK_FAIL:   *attr = ATTR_BOLD; return t->error;
+    case LOC_WARNING: return t->warning;
+    case LOC_NOTE:    return t->comment;
+    case OUTK_CMD:    return t->comment;
+    case OUTK_DONE:   *attr = ATTR_BOLD; return t->keyword;
+    default:          return t->text;
+    }
+}
+
+static void draw_output(Screen *s)
+{
+    const Theme *t = A.theme;
+    Rect r = O.rect;
+    bool focused = O.focused;
+    screen_fill(s, r.x, r.y, r.w, r.h, ' ', t->text, t->bg);
+    ui_frame(s, r, focused, focused ? t->frame_active : t->frame_inactive, t->bg);
+    const char *title = O.shown == OUT_RUN ? " RUN " : " BUILD ";
+    int tl = screen_text(s, r.x + 2, r.y, r.w - 4, title, focused ? t->tab_active : t->tab_inactive, t->bg, 0);
+    if (O.status[0]) {
+        char st[112];
+        snprintf(st, sizeof st, " %s ", O.status);
+        int sl = text_width(st);
+        int sx = r.x + r.w - 2 - sl;
+        if (sx > r.x + 2 + tl)
+            screen_text(s, sx, r.y, sl, st, t->info, t->bg, 0);
+    }
+
+    int ih = r.h - 2, iw = r.w - 2;
+    if (ih < 1 || iw < 1)
+        return;
+    if (O.n == 0) {
+        screen_text(s, r.x + 2, r.y + 1, iw - 2, "F9 build   Ctrl+F9 build and run   F8 next error   Ctrl+J hide",
+                    t->comment, t->bg, 0);
+        return;
+    }
+    if (O.follow && O.sel >= 0) {
+        if (O.sel < O.top)
+            O.top = O.sel;
+        if (O.sel >= O.top + ih)
+            O.top = O.sel - ih + 1;
+        O.follow = false;
+    } else if (O.tail) {
+        O.top = O.n - ih;
+    }
+    O.top = clampi(O.top, 0, O.n - ih);
+
+    for (int row = 0; row < ih && O.top + row < O.n; row++) {
+        int i = O.top + row;
+        const OutLine *l = &O.lines[i];
+        uint8_t attr;
+        uint32_t fg = out_color(l->kind, &attr), bg = t->bg;
+        if (i == O.sel) {
+            fg = focused ? t->sel_fg : t->match_fg;
+            bg = focused ? t->sel_bg : t->match_bg;
+            screen_fill(s, r.x + 1, r.y + 1 + row, iw, 1, ' ', fg, bg);
+        }
+        const char *p = l->text, *e = p + strlen(p);
+        for (int c = 0; c < O.left && p < e; c++) /* horizontal scroll */
+            utf8_next(&p, e);
+        screen_text(s, r.x + 1, r.y + 1 + row, iw, p, fg, bg, attr);
+    }
+    if (O.n > ih)
+        ui_vscroll(s, r.x + r.w - 1, r.y + 1, ih, O.top, ih, O.n, t);
+}
+
+static void cmd_build(void) { out_begin(true, false); }
+static void cmd_build_run(void) { out_begin(true, true); }
+static void cmd_run(void) { out_begin(false, true); }
+static void cmd_stop(void) { out_stop(); }
+static void cmd_next_error(void) { out_next_error(true); }
+static void cmd_prev_error(void) { out_next_error(false); }
+static void cmd_toggle_output(void) { out_toggle(); }
+
+static void cmd_set_build_command(void)
+{
+    char hint[256];
+    snprintf(hint, sizeof hint, "$file $name $dir = the current file.  Empty = %s", default_build());
+    dlg_open(DLG_BUILDCMD, "Build Command (F9)", build_command(), hint);
+}
+
+static void cmd_set_run_command(void)
+{
+    char hint[256];
+    snprintf(hint, sizeof hint, "$file $name $dir = the current file.  Empty = %s", default_run());
+    dlg_open(DLG_RUNCMD, "Run Command (Ctrl+F9)", run_command(), hint);
 }
 
 /* ---- commands (also listed in the palette) ---- */
@@ -3401,10 +4027,19 @@ static const Command *commands(int *n)
         { "Search: Replace",                 "Ctrl+H",         cmd_replace },
         { "Go: Go to Line...",               "Ctrl+G",         cmd_goto_line },
         { "Go: Matching Bracket",            "Ctrl+Shift+\\",  cmd_bracket },
+        { "Build: Build",                    "F9",             cmd_build },
+        { "Build: Build and Run",            "Ctrl+F9",        cmd_build_run },
+        { "Build: Run Without Building",     "",               cmd_run },
+        { "Build: Stop",                     "F9",             cmd_stop },
+        { "Build: Next Error",               "F8",             cmd_next_error },
+        { "Build: Previous Error",           "Shift+F8",       cmd_prev_error },
+        { "Build: Set Build Command...",     "",               cmd_set_build_command },
+        { "Build: Set Run Command...",       "",               cmd_set_run_command },
         { "View: Theme Classic (blue)",      "Ctrl+T",         cmd_theme_classic },
         { "View: Theme Phosphor (green)",    "Ctrl+T",         cmd_theme_phosphor },
         { "View: Toggle Line Numbers",       "Ctrl+Shift+L",   cmd_line_numbers },
         { "View: Toggle Explorer",           "Ctrl+B",         cmd_toggle_explorer },
+        { "View: Toggle Output Panel",       "Ctrl+J",         cmd_toggle_output },
         { "View: Focus Explorer / Editor",   "Ctrl+E",         cmd_focus_explorer },
         { "View: Split Side by Side",        "Ctrl+\\",        cmd_split_side },
         { "View: Split Stacked",             "Ctrl+\\",        cmd_split_stack },
@@ -3438,6 +4073,14 @@ static bool handle_global_key(int key, unsigned mods)
     }
     if (key == KEY_F1 && !ctrl && !alt) { /* F1, as in Turbo: everything cedit can do */
         cmd_palette();
+        return true;
+    }
+    if (key == KEY_F9 && !alt && !shift) { /* F9 build, Ctrl+F9 build and run; either stops */
+        out_begin(true, ctrl);
+        return true;
+    }
+    if (key == KEY_F8 && !ctrl && !alt) {
+        out_next_error(!shift);
         return true;
     }
     if (!ctrl || alt) /* Ctrl+Alt is AltGr on many keyboards: that's typing, not a shortcut */
@@ -3508,6 +4151,16 @@ static bool handle_global_key(int key, unsigned mods)
     case 'g':
         cmd_goto_line();
         return true;
+    case 'j':
+        out_toggle();
+        return true;
+    case 'c':
+        if (O.focused) { /* copy the selected line of output */
+            if (O.sel >= 0)
+                plat_set_clipboard(O.lines[O.sel].text);
+            return true;
+        }
+        break;
     case 'w':
         close_focused_tab();
         return true;
@@ -3811,6 +4464,11 @@ static bool on_tab_label(const Pane *p, int cx)
 /* Which draggable border is at cell (cx, cy)? Sets *off to the grab offset. */
 static int border_at(int cx, int cy, int *off)
 {
+    Rect orr = O.rect; /* the output panel's top border, or the pane border above it */
+    if (orr.h > 0 && (cy == orr.y || cy == orr.y - 1) && cx >= orr.x && cx < orr.x + orr.w) {
+        *off = cy - orr.y;
+        return DRAG_OUTPUT;
+    }
     Rect sr = A.side_rect;
     if (sr.w > 0) {
         int edge = sr.x + sr.w - 1; /* explorer's right border; the pane's left border is next to it */
@@ -3842,13 +4500,17 @@ static MouseCursor drag_cursor(int kind)
 {
     if (kind == DRAG_SIDEBAR || (kind == DRAG_SPLIT && A.split == SPLIT_SIDE))
         return CURSOR_RESIZE_EW;
-    if (kind == DRAG_SPLIT)
+    if (kind == DRAG_SPLIT || kind == DRAG_OUTPUT)
         return CURSOR_RESIZE_NS;
     return CURSOR_ARROW;
 }
 
 static void drag_border(int cx, int cy)
 {
+    if (A.drag == DRAG_OUTPUT) {
+        O.h = clampi(A.rows - (cy - A.drag_off), 3, A.rows - MIN_PANE_ROWS);
+        return;
+    }
     if (A.drag == DRAG_SIDEBAR) {
         A.side_w = clampi(cx - A.drag_off + 1, SIDEBAR_MIN_W, A.cols - 2 * MIN_PANE_COLS);
     } else if (A.drag == DRAG_SPLIT && A.split == SPLIT_SIDE && A.area.w > 0) {
@@ -3940,6 +4602,8 @@ static void handle_click(const Event *ev)
         if (ev->clicks >= 2) { /* double-click a border: back to the default size */
             if (kind == DRAG_SIDEBAR)
                 A.side_w = 0;
+            else if (kind == DRAG_OUTPUT)
+                O.h = 0;
             else
                 A.split_frac = 0.5f;
             return;
@@ -3949,8 +4613,21 @@ static void handle_click(const Event *ev)
         return;
     }
 
+    if (rect_contains(O.rect, cx, cy)) {
+        out_focus();
+        int row = cy - (O.rect.y + 1);
+        if (row >= 0 && row < O.rect.h - 2 && O.top + row < O.n) {
+            O.sel = O.top + row;
+            O.tail = false;
+            if (ev->clicks >= 2)
+                out_jump(O.sel);
+        }
+        return;
+    }
+
     if (rect_contains(A.side_rect, cx, cy)) {
         A.focus = -1;
+        O.focused = false;
         int row = cy - (A.side_rect.y + 1);
         if (row >= 0 && row < A.side_rect.h - 2 && A.side_top + row < explorer_count()) {
             A.side_sel = A.side_top + row;
@@ -3997,6 +4674,11 @@ static void handle_wheel(const Event *ev)
         A.side_top -= notches * 3;
         return;
     }
+    if (rect_contains(O.rect, cx, cy)) {
+        O.top -= notches * 3;
+        O.tail = false;
+        return;
+    }
     for (int i = 0; i < pane_count(); i++) {
         Pane *p = &A.panes[i];
         if (!rect_contains(p->rect, cx, cy) || !p->ntabs)
@@ -4012,6 +4694,11 @@ static void handle_wheel(const Event *ev)
 
 int app_timeout_ms(void)
 {
+    if (O.proc) { /* a build is running: collect its output often */
+        uint64_t since = plat_ticks_ms() - A.blink_epoch;
+        int blink = (int)(BLINK_MS - since % BLINK_MS);
+        return blink < 30 ? blink : 30;
+    }
     if (!A.win_focused || !focused_tab())
         return -1; /* no blinking cursor visible: sleep until an event */
     uint64_t since = plat_ticks_ms() - A.blink_epoch;
@@ -4043,10 +4730,12 @@ bool app_handle(const Event *ev)
                     dlg_key(ev->key, ev->mods);
                 break;
             }
-            if (A.focus >= 0 && ac_key(ev->key, ev->mods))
+            if (A.focus >= 0 && !O.focused && ac_key(ev->key, ev->mods))
                 break;
             if (!handle_global_key(ev->key, ev->mods)) {
-                if (A.focus < 0)
+                if (O.focused)
+                    handle_output_key(ev->key, ev->mods);
+                else if (A.focus < 0)
                     handle_explorer_key(ev->key);
                 else
                     handle_editor_key(ev->key, ev->mods);
@@ -4071,6 +4760,8 @@ bool app_handle(const Event *ev)
             dlg_type(ev->text);
             break;
         }
+        if (O.focused)
+            break; /* the output panel takes no typing */
         if (A.focus >= 0 && A.find.open && A.find.focused && A.find.pane == A.focus) {
             find_type(ev->text);
         } else if (A.focus >= 0 && focused_tab()) {

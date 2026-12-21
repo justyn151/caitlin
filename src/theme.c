@@ -40,6 +40,9 @@ const Theme theme_classic = {
 
     .dialog_bg = 0x00AAAA,
     .dialog_fg = 0x000000,
+
+    .error = 0xFF5555,
+    .warning = 0x55FFFF,
 };
 
 /* Phosphor: monochrome green screen; syntax shown by brightness only. */
@@ -81,4 +84,7 @@ const Theme theme_phosphor = {
 
     .dialog_bg = 0x33FF33,
     .dialog_fg = 0x000000,
+
+    .error = 0xCCFFCC,
+    .warning = 0x88EE88,
 };

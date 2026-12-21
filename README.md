@@ -28,6 +28,9 @@ keys you already know (Ctrl+S, Ctrl+C, Ctrl+Z…), and runs on Windows, Linux an
 - **Word completion**: suggests words from your open files (plus C keywords and common
   library names) as you type; Tab or Enter accepts.
 - **Multiple cursors**: Ctrl+D (next occurrence), Alt+click, Ctrl+Alt+Up/Down.
+- **Build and run**: F9 builds, Ctrl+F9 builds and runs, with the output in a panel at the
+  bottom. Compiler errors are highlighted; F8 (or Enter, or a double-click) opens the file
+  at the error. See [Building your code](#building-your-code).
 - **Safe with your files**: saves are crash-safe (written to a temp file, flushed to disk,
   then swapped in), and CRLF/LF line endings and BOMs are kept as they were.
 - Remembers window position, size, font size and theme. Uses no CPU while idle.
@@ -78,6 +81,9 @@ You can also drop files onto the window.
 | Shift + movement keys | Select |
 | Ctrl+F, F3 / Shift+F3 | Find, next / previous match |
 | Ctrl+H | Replace (Enter: one, Ctrl+Enter: all) |
+| F9 / Ctrl+F9 | Build / build and run (press again to stop) |
+| F8 / Shift+F8 | Next / previous error |
+| Ctrl+J | Output panel: go to it, press again to hide it |
 | Ctrl+D | Select word, then add the next occurrence as a new cursor |
 | Ctrl+Alt+Up / Down, Alt+click | Add a cursor |
 | Esc | Close find / back to one cursor / clear selection |
@@ -104,9 +110,29 @@ its parent, F2 to rename, Delete to delete, F5 to refresh. One click opens a fol
 double-click opens a file. Files changed by other programs reload when you switch back to
 cedit.
 
+## Building your code
+
+F9 saves your files and runs the build command in the explorer's folder; Ctrl+F9 also runs
+the program afterwards. Without any setup:
+
+| | Build (F9) | Run (Ctrl+F9) |
+|---|---|---|
+| Folder has a `Makefile` | `make` | `make run` if the Makefile has a `run` target |
+| No Makefile | `gcc -Wall -g -o $dir/$name $file` (g++ for C++ files) | the program just built |
+
+To use your own command, open the palette (F1) and choose **Build: Set Build Command** (or
+**Set Run Command**), e.g. `gcc -o main main.c`. Each project folder remembers its own
+commands. In a command, `$file` is the current file, `$name` its name without the
+extension and `$dir` its folder; leave it empty to go back to the default. Commands run
+through the system shell, so `&&` and pipes work.
+
+The program's output shows in the panel. It can't read keyboard input there (`scanf` gets
+end-of-file), so run interactive programs from a terminal.
+
 ## Status
 
-Working and used daily, still growing. Next up: build integration (F9 runs `make` and jumps to errors). See [PLAN.md](PLAN.md) for the full
+Working and used daily, still growing. Next up: polish (a config file, reopening the last
+session, recent files, crash recovery). See [PLAN.md](PLAN.md) for the full
 plan.
 
 ## Third-party

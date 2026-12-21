@@ -19,4 +19,10 @@ typedef struct {
 void settings_load(Settings *s);
 void settings_save(const Settings *s);
 
+/* Per-project values, e.g. the build command, stored in <config dir>/projects.ini
+ * under a [project folder] heading. get returns a malloc'd value or NULL;
+ * set with value NULL removes the key. */
+char *settings_project_get(const char *project, const char *key);
+bool settings_project_set(const char *project, const char *key, const char *value);
+
 #endif
