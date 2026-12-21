@@ -18,6 +18,7 @@ typedef struct {
     int autocomplete;   /* 1/0, -1 = default (on) */
     int cursor_blink;   /* 1/0, -1 = default (on) */
     int restore_session; /* 1/0, -1 = default (on) */
+    int crt;            /* CRT effect: 1/0, -1 = default (off) */
 } Settings;
 
 /* settings.ini's full path (malloc'd), or NULL. */

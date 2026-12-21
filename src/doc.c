@@ -202,6 +202,7 @@ static void syn_invalidate(Doc *d, size_t pos)
 static bool apply(Doc *d, size_t pos, size_t ndel, const char *ins, size_t nins)
 {
     syn_invalidate(d, pos);
+    d->version++;
     if (nins && !buf_insert(&d->buf, pos + ndel, ins, nins))
         return false;
     buf_delete(&d->buf, pos, ndel);

@@ -6,6 +6,7 @@
  * all cursors at once, as one undo step. */
 #include "app.h"
 #include "build.h"
+#include "cindex.h"
 #include "doc.h"
 #include "explorer.h"
 #include "process.h"
@@ -192,6 +193,13 @@ static char *normalize_root(const char *root);
 static void set_title(void);
 
 /* ---- small helpers -------------------------------------------------------------- */
+
+/* Files were created, renamed or deleted: the explorer and the code index look again. */
+static void files_changed(void)
+{
+    explorer_refresh();
+    cindex_rescan();
+}
 
 static int pane_count(void)
 {
@@ -898,6 +906,7 @@ static bool save_doc(Doc *d)
                 swap_forget(i);
         if (is_settings_file(d->path))
             reload_settings();
+        cindex_saved(d->path);
         return true;
     }
     char msg[1024];
@@ -1874,51 +1883,52 @@ static void find_count(Doc *d, size_t sel_start, int *index, int *total)
 
 /* ---- autocomplete ------------------------------------------------------------------ */
 
-/* Simple word completion: words from the open documents (the current one
- * first, nearest to the cursor first), plus C keywords and common library
- * names in C files. Opens by itself after AC_MIN_PREFIX word characters. */
+/* The completion list: words from the open documents (the current one first,
+ * nearest to the cursor first) and, in C files, what the code index knows:
+ * locals and parameters, the project's functions, types, globals and macros,
+ * and the C library's, each with its type or prototype. After `.` or `->` it
+ * lists the members of the struct on the left instead. It opens by itself
+ * after AC_MIN_PREFIX word characters, and right after . and -> in C. */
 #define AC_MAX        200
 #define AC_ROWS       8
 #define AC_MIN_PREFIX 2
 #define AC_MAX_WORD   64
+#define AC_COLLECT    20000         /* candidates looked at before ranking */
+#define SENSE_MAX     (4u << 20)    /* bigger C files get word completion only */
 
 static const char *c_words[] = {
     "auto", "break", "case", "char", "const", "continue", "default", "double", "else",
     "enum", "extern", "float", "for", "goto", "inline", "int", "long", "register",
     "restrict", "return", "short", "signed", "sizeof", "static", "struct", "switch",
     "typedef", "union", "unsigned", "void", "volatile", "while", "bool", "true", "false",
-    "NULL", "size_t", "ssize_t", "ptrdiff_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t",
-    "int8_t", "int16_t", "int32_t", "int64_t", "uintptr_t", "intptr_t", "FILE", "EOF",
     "include", "define", "ifdef", "ifndef", "endif", "pragma", "undef", "elif",
-    "printf", "fprintf", "snprintf", "sprintf", "vsnprintf", "puts", "fputs", "putchar",
-    "fopen", "fclose", "fread", "fwrite", "fgets", "fgetc", "fseek", "ftell", "fflush",
-    "scanf", "sscanf", "malloc", "calloc", "realloc", "free", "exit", "abort", "atoi",
-    "strtol", "strtoul", "strtod", "qsort", "bsearch", "memcpy", "memmove", "memset",
-    "memcmp", "strlen", "strcmp", "strncmp", "strcpy", "strncpy", "strcat", "strchr",
-    "strrchr", "strstr", "isalpha", "isdigit", "isalnum", "isspace", "isupper", "islower",
-    "toupper", "tolower", "assert", "errno", "stdin", "stdout", "stderr",
 };
 
 typedef struct {
     char *word;
+    char *detail;       /* type, prototype or value; NULL for plain words */
     int score;          /* 0 = same case prefix, 1 = other case */
-    size_t dist;        /* bytes from the cursor (other documents: far away) */
+    size_t dist;        /* bytes from the cursor (other files: far away) */
 } AcItem;
 
 static struct {
     bool open;
+    bool members;       /* a member list, after . or -> */
     int pane;
-    AcItem items[AC_MAX];
-    int n, sel, top;
+    AcItem *items;
+    int n, cap, sel, top;
     bool eat_space;     /* Ctrl+Space can also type a space: drop it */
 } AC;
 
 static void ac_close(void)
 {
-    for (int i = 0; i < AC.n; i++)
+    for (int i = 0; i < AC.n; i++) {
         free(AC.items[i].word);
+        free(AC.items[i].detail);
+    }
     AC.n = 0;
     AC.open = false;
+    AC.members = false;
 }
 
 static bool is_word_byte(char c)
@@ -1934,9 +1944,35 @@ static size_t word_start_before(Doc *d, size_t pos)
     return pos;
 }
 
-static void ac_add(const char *w, size_t n, const char *prefix, size_t np, size_t dist)
+/* Is the text just before pos code (not a comment or string)? */
+static bool code_at(Doc *d, size_t pos)
 {
-    if (n <= np || n > AC_MAX_WORD || isdigit((unsigned char)w[0]))
+    if (!d->is_c)
+        return true;
+    size_t line = buf_line_of(&d->buf, pos), len;
+    const uint8_t *roles;
+    if (!load_line(d, line, &len, &roles) || !roles)
+        return true;
+    size_t i = pos - buf_line_start(&d->buf, line);
+    if (len == 0 || i == 0)
+        return doc_syn_state(d, line) == SYN_STATE_START;
+    return in_code(roles, i - 1);
+}
+
+/* The code index's view of t's document (C files only). */
+static bool sense_for(Tab *t, CSense *s)
+{
+    Doc *d = tab_doc(t);
+    size_t len = buf_len(&d->buf);
+    if (!d->is_c || len > SENSE_MAX)
+        return false;
+    return cindex_sense(d, d->version, d->path, buf_contiguous(&d->buf), len, s);
+}
+
+static void ac_push(const char *w, size_t n, const char *prefix, size_t np, size_t dist, const char *detail)
+{
+    if (n < np || n > AC_MAX_WORD || (n == np && !AC.members) || isdigit((unsigned char)w[0]) ||
+        AC.n >= AC_COLLECT)
         return;
     int score;
     if (memcmp(w, prefix, np) == 0)
@@ -1947,22 +1983,20 @@ static void ac_add(const char *w, size_t n, const char *prefix, size_t np, size_
                 return;
         score = 1;
     }
-    for (int i = 0; i < AC.n; i++) {
-        AcItem *it = &AC.items[i];
-        if (strlen(it->word) == n && memcmp(it->word, w, n) == 0) {
-            if (dist < it->dist)
-                it->dist = dist;
+    if (AC.n == AC.cap) {
+        int nc = AC.cap ? AC.cap * 2 : 256;
+        AcItem *v = realloc(AC.items, (size_t)nc * sizeof *v);
+        if (!v)
             return;
-        }
+        AC.items = v;
+        AC.cap = nc;
     }
-    if (AC.n == AC_MAX)
-        return;
     char *copy = malloc(n + 1);
     if (!copy)
         return;
     memcpy(copy, w, n);
     copy[n] = '\0';
-    AC.items[AC.n++] = (AcItem){ copy, score, dist };
+    AC.items[AC.n++] = (AcItem){ copy, detail && *detail ? dup_str(detail) : NULL, score, dist };
 }
 
 /* Adds the words of d; `skip` is the start of the word being typed (not offered). */
@@ -1978,12 +2012,67 @@ static void ac_scan(Doc *d, const char *prefix, size_t np, size_t head, size_t s
         size_t j = i;
         while (j < len && is_word_byte(text[j]))
             j++;
-        if (!(current && i == skip)) {
+        /* quick check before the full one */
+        if (!(current && i == skip) && j - i > np &&
+            (np == 0 || tolower((unsigned char)text[i]) == tolower((unsigned char)prefix[0]))) {
             size_t dist = current ? (i > head ? i - head : head - i) : SIZE_MAX / 2;
-            ac_add(text + i, j - i, prefix, np, dist);
+            ac_push(text + i, j - i, prefix, np, dist, NULL);
         }
         i = j;
     }
+}
+
+typedef struct {
+    const char *prefix;
+    size_t np;
+    size_t head;
+    int index;
+} AcCtx;
+
+static void ac_member(const CDecl *d, void *ctx)
+{
+    AcCtx *c = ctx;
+    char det[160];
+    cs_detail(d, det, sizeof det);
+    ac_push(d->name, strlen(d->name), c->prefix, c->np, (size_t)c->index++, det);
+}
+
+static void ac_local(const CDecl *d, void *ctx)
+{
+    AcCtx *c = ctx;
+    char det[160];
+    cs_detail(d, det, sizeof det);
+    ac_push(d->name, strlen(d->name), c->prefix, c->np, c->head > d->off ? c->head - d->off : 0, det);
+}
+
+/* Functions, globals, types, macros and enum constants of the index. */
+static void ac_symbols(const CSense *s, const char *prefix, size_t np, size_t head)
+{
+    int first = tolower((unsigned char)prefix[0]);
+    for (int f = -1; f < s->nfiles; f++) {
+        const CFile *cf = f < 0 ? s->cur : s->files[f];
+        if (!cf)
+            continue;
+        for (int i = 0; i < cf->ndecls; i++) {
+            const CDecl *d = &cf->decls[i];
+            if (!d->name || tolower((unsigned char)d->name[0]) != first || (f >= 0 && d->is_static) ||
+                d->kind == CK_LOCAL || d->kind == CK_PARAM || d->kind == CK_FIELD)
+                continue;
+            size_t n = strlen(d->name);
+            if (n <= np)
+                continue;
+            char det[160];
+            cs_detail(d, det, sizeof det);
+            size_t dist = f < 0 ? (head > d->off ? head - d->off : d->off - head) : SIZE_MAX / 4;
+            ac_push(d->name, n, prefix, np, dist, det);
+        }
+    }
+}
+
+static int cmp_ac_word(const void *a, const void *b)
+{
+    const AcItem *x = a, *y = b;
+    return strcmp(x->word, y->word);
 }
 
 static int cmp_ac(const void *a, const void *b)
@@ -1994,6 +2083,48 @@ static int cmp_ac(const void *a, const void *b)
     if (x->dist != y->dist)
         return x->dist < y->dist ? -1 : 1;
     return strcmp(x->word, y->word);
+}
+
+/* Merges duplicates (best rank, any detail), ranks, and keeps the best AC_MAX. */
+static void ac_finish(void)
+{
+    if (AC.n == 0)
+        return;
+    qsort(AC.items, (size_t)AC.n, sizeof *AC.items, cmp_ac_word);
+    int w = 0;
+    for (int i = 0; i < AC.n; i++) {
+        AcItem *it = &AC.items[i];
+        if (w > 0 && strcmp(AC.items[w - 1].word, it->word) == 0) {
+            AcItem *k = &AC.items[w - 1];
+            if (it->score < k->score)
+                k->score = it->score;
+            if (it->dist < k->dist)
+                k->dist = it->dist;
+            if (!k->detail) {
+                k->detail = it->detail;
+                it->detail = NULL;
+            }
+            free(it->word);
+            free(it->detail);
+            continue;
+        }
+        AC.items[w++] = *it;
+    }
+    AC.n = w;
+    qsort(AC.items, (size_t)AC.n, sizeof *AC.items, cmp_ac);
+    while (AC.n > AC_MAX) {
+        AC.n--;
+        free(AC.items[AC.n].word);
+        free(AC.items[AC.n].detail);
+    }
+}
+
+static void ac_show(void)
+{
+    AC.open = AC.n > 0;
+    AC.pane = A.focus;
+    AC.sel = 0;
+    AC.top = 0;
 }
 
 /* (Re)builds the list for the word before the main cursor. manual: opened with
@@ -2016,12 +2147,35 @@ static void ac_update(bool manual)
     if (head < buf_len(&d->buf) && is_word_byte(buf_at(&d->buf, head)))
         return;
     size_t start = word_start_before(d, head), np = head - start;
-    if (np == 0 || np > AC_MAX_WORD || (np < AC_MIN_PREFIX && !manual && !was_open))
+    if (np > AC_MAX_WORD)
         return;
     char prefix[AC_MAX_WORD + 1];
     buf_copy(&d->buf, start, np, prefix);
     prefix[np] = '\0';
-    if (isdigit((unsigned char)prefix[0]))
+    if (np && isdigit((unsigned char)prefix[0]))
+        return;
+
+    CSense s;
+    bool sense = d->is_c && code_at(d, head) && sense_for(t, &s);
+
+    /* after . or -> : the members of what is on the left */
+    bool dot = start >= 1 && buf_at(&d->buf, start - 1) == '.';
+    bool arrow = start >= 2 && buf_at(&d->buf, start - 1) == '>' && buf_at(&d->buf, start - 2) == '-';
+    if (sense && (dot || arrow)) {
+        AcCtx mc = { prefix, np, head, 0 };
+        AC.members = true;
+        bool known = cs_members(&s, start, ac_member, &mc);
+        if (known) {
+            ac_finish();
+            ac_show();
+            if (AC.open)
+                return;
+        }
+        ac_close();
+        if (known || np == 0)
+            return;
+    }
+    if (np == 0 || (np < AC_MIN_PREFIX && !manual && !was_open))
         return;
 
     ac_scan(d, prefix, np, head, start, true);
@@ -2030,15 +2184,28 @@ static void ac_update(bool manual)
             ac_scan(A.docs[i], prefix, np, 0, 0, false);
     if (d->is_c)
         for (size_t i = 0; i < sizeof c_words / sizeof *c_words; i++)
-            ac_add(c_words[i], strlen(c_words[i]), prefix, np, SIZE_MAX);
-
-    if (AC.n == 0)
-        return;
-    qsort(AC.items, (size_t)AC.n, sizeof *AC.items, cmp_ac);
-    AC.open = true;
-    AC.pane = A.focus;
-    AC.sel = 0;
-    AC.top = 0;
+            ac_push(c_words[i], strlen(c_words[i]), prefix, np, SIZE_MAX, NULL);
+    if (sense) {
+        CScope sc;
+        cs_scope_open(&sc, &s, head);
+        AcCtx lc = { prefix, np, head, 0 };
+        cs_each_local(&sc, ac_local, &lc);
+        ac_symbols(&s, prefix, np, head);
+        ac_finish();
+        for (int i = 0; i < AC.n; i++) /* words that are also declarations: say what they are */
+            if (!AC.items[i].detail) {
+                const CDecl *dd = cs_lookup(&sc, AC.items[i].word, strlen(AC.items[i].word));
+                char det[160];
+                if (dd) {
+                    cs_detail(dd, det, sizeof det);
+                    AC.items[i].detail = det[0] ? dup_str(det) : NULL;
+                }
+            }
+        cs_scope_close(&sc);
+    } else {
+        ac_finish();
+    }
+    ac_show();
 }
 
 static void ac_fn(Tab *t, Cur *c, int i, Edit *e, void *ctx)
@@ -2086,27 +2253,45 @@ static bool ac_key(int key, unsigned mods)
     }
 }
 
-static void draw_autocomplete(Screen *s, Pane *p, Tab *tab)
+/* Draws the list under the cursor line (`skip` rows lower), or above it when
+ * there is no room below. */
+static void draw_autocomplete(Screen *s, Pane *p, Tab *tab, int skip)
 {
     const Theme *t = A.theme;
     Doc *d = tab_doc(tab);
     Cur *c = primary(tab);
     int rows = AC.n < AC_ROWS ? AC.n : AC_ROWS;
-    int w = 12;
+    int name_w = 8, det_w = 0;
     for (int i = 0; i < AC.n; i++) {
-        int len = (int)strlen(AC.items[i].word) + 4;
-        if (len > w)
-            w = len;
+        int len = text_width(AC.items[i].word);
+        if (len > name_w)
+            name_w = len;
+        if (AC.items[i].detail) {
+            int dl = text_width(AC.items[i].detail);
+            if (dl > det_w)
+                det_w = dl;
+        }
     }
-    if (w > p->text_w)
-        w = p->text_w;
+    name_w = clampi(name_w, 8, 40);
+    det_w = det_w > 60 ? 60 : det_w;
+    int w = name_w + 4 + (det_w ? det_w + 2 : 0);
+    if (w > p->rect.w - 2) { /* narrow pane: the details get what is left */
+        w = p->rect.w - 2;
+        det_w = w - name_w - 6;
+        if (det_w < 4) {
+            det_w = 0;
+            name_w = w - 4;
+        }
+    }
+    if (w < 6)
+        return;
     size_t line = buf_line_of(&d->buf, c->head);
     int cy = p->text_y + (int)(line - tab->top);
     int cx = p->text_x + col_of(d, word_start_before(d, c->head)) - tab->left - 1;
     if (cy < p->text_y || cy >= p->text_y + p->body_h)
         return;
     int h = rows + 2;
-    int y = cy + 1;
+    int y = cy + 1 + skip;
     if (y + h > p->text_y + p->body_h && cy - h >= p->text_y)
         y = cy - h; /* no room below: open above the line */
     int x = clampi(cx, p->rect.x, p->rect.x + p->rect.w - w);
@@ -2124,10 +2309,94 @@ static void draw_autocomplete(Screen *s, Pane *p, Tab *tab)
         bool sel = i == AC.sel;
         uint32_t fg = sel ? t->sel_fg : t->dialog_fg, bg = sel ? t->sel_bg : t->dialog_bg;
         screen_fill(s, x + 1, y + 1 + r, w - 2, 1, ' ', fg, bg);
-        screen_text(s, x + 2, y + 1 + r, w - 4, AC.items[i].word, fg, bg, 0);
+        screen_text(s, x + 2, y + 1 + r, name_w, AC.items[i].word, fg, bg, 0);
+        if (det_w && AC.items[i].detail)
+            screen_text(s, x + 4 + name_w, y + 1 + r, det_w, AC.items[i].detail,
+                        sel ? t->sel_fg : t->dialog_hint, bg, 0);
     }
     if (AC.n > rows)
         ui_vscroll(s, x + w - 1, y + 1, rows, AC.top, rows, AC.n, t);
+}
+
+/* Would the completion list open above the cursor row cy? */
+static bool ac_above(Pane *p, int cy)
+{
+    int h = (AC.n < AC_ROWS ? AC.n : AC_ROWS) + 2;
+    return cy + 1 + h > p->text_y + p->body_h && cy - h >= p->text_y;
+}
+
+/* ---- parameter hints ------------------------------------------------------------------ */
+
+/* Inside the parentheses of a call, a line above the cursor shows the
+ * function's parameters, the one being typed highlighted. Esc hides it until
+ * the cursor leaves that call; Ctrl+Shift+Space shows it again. */
+static struct {
+    const Doc *doc;     /* what the hint was worked out for */
+    unsigned version;
+    size_t pos;
+    bool valid, has;
+    CSig sig;
+    bool hidden;        /* Esc: not for the call that starts at hide_open */
+    const Doc *hide_doc;
+    size_t hide_open;
+    bool shown;         /* drawn in the last frame */
+} SG;
+
+static const CSig *sig_current(Tab *t)
+{
+    Doc *d = tab_doc(t);
+    Cur *c = primary(t);
+    if (!d->is_c || t->ncurs > 1 || !cur_empty(c))
+        return NULL;
+    if (!SG.valid || SG.doc != d || SG.version != d->version || SG.pos != c->head) {
+        CSense s;
+        SG.has = code_at(d, c->head) && sense_for(t, &s) && cs_signature(&s, c->head, &SG.sig);
+        SG.doc = d;
+        SG.version = d->version;
+        SG.pos = c->head;
+        SG.valid = true;
+    }
+    if (!SG.has || (SG.hidden && SG.hide_doc == d && SG.hide_open == SG.sig.open))
+        return NULL;
+    return &SG.sig;
+}
+
+static void sig_hide(void)
+{
+    SG.hidden = true;
+    SG.hide_doc = SG.doc;
+    SG.hide_open = SG.sig.open;
+}
+
+/* One row at screen row `row`, lined up so its ( sits over the call's (. */
+static void draw_signature(Screen *s, Pane *p, Tab *tab, const CSig *sg, int row)
+{
+    const Theme *t = A.theme;
+    Doc *d = tab_doc(tab);
+    const char *text = sg->text;
+    int len = (int)strlen(text);
+    int maxw = p->rect.w - 2;
+    int w = len + 2;
+    int skip = 0; /* characters cut off at the left when it doesn't fit */
+    if (w > maxw) {
+        w = maxw;
+        if (sg->hl1 > w - 2)
+            skip = sg->hl1 - (w - 2);
+    }
+    if (w < 4)
+        return;
+    const char *paren = strchr(text, '(');
+    int px = p->text_x + col_of(d, sg->open) - tab->left;
+    int x = px - (paren ? (int)(paren - text) : 0) - 1 + skip;
+    x = clampi(x, p->rect.x + 1, p->rect.x + p->rect.w - 1 - w);
+    screen_fill(s, x, row, w, 1, ' ', t->dialog_fg, t->dialog_bg);
+    screen_text(s, x + 1, row, w - 2, text + skip, t->dialog_fg, t->dialog_bg, 0);
+    if (sg->hl0 >= 0) {
+        int a = clampi(sg->hl0 - skip, 0, w - 2), b = clampi(sg->hl1 - skip, 0, w - 2);
+        char part[256];
+        snprintf(part, sizeof part, "%.*s", b - a, text + skip + a);
+        screen_text(s, x + 1 + a, row, b - a, part, t->sel_fg, t->sel_bg, 0);
+    }
 }
 
 /* ---- init / settings ------------------------------------------------------------------ */
@@ -2150,6 +2419,7 @@ bool app_init(const char *root, int nfiles, char **files)
     A.root = normalize_root(root);
     if (!A.root)
         return false;
+    cindex_open(A.root);
     if (!explorer_init(A.root))
         return false;
     memset(&O, 0, sizeof O);
@@ -2194,6 +2464,7 @@ void app_shutdown(void)
     free(O.run_cmd);
     memset(&O, 0, sizeof O);
     explorer_free();
+    cindex_close();
     free(A.root);
     free(A.line);
     free(A.roles);
@@ -2201,6 +2472,9 @@ void app_shutdown(void)
     free(A.line_clip);
     dlg_close();
     ac_close();
+    free(AC.items);
+    memset(&AC, 0, sizeof AC);
+    memset(&SG, 0, sizeof SG);
     free(M.text);
     free(M.roles);
     memset(&M, 0, sizeof M);
@@ -2227,6 +2501,7 @@ void app_apply_settings(const Settings *s)
     A.autocomplete = s->autocomplete != 0;
     A.blink = s->cursor_blink != 0;
     A.restore_session = s->restore_session != 0;
+    render_set_crt(s->crt > 0);
 }
 
 /* settings.ini was saved from the editor: apply it now. */
@@ -2257,6 +2532,7 @@ void app_store_settings(Settings *s)
     snprintf(s->theme, sizeof s->theme, "%s", A.theme->name);
     s->line_numbers = A.line_numbers ? 1 : 0;
     s->sidebar_w = A.side_w;
+    s->crt = render_crt() ? 1 : 0;
 }
 
 uint32_t app_clear_color(void)
@@ -2656,8 +2932,26 @@ static void draw_pane(Screen *s, int pi, bool focused)
 
     if (A.find.open && A.find.pane == pi)
         draw_find_box(s, p, d, tab, focused);
-    if (focused && AC.open && AC.pane == pi)
-        draw_autocomplete(s, p, tab);
+
+    /* the parameter hint goes above the cursor line, or below it when the line
+     * is at the top or the completion list opens above */
+    bool ac = focused && AC.open && AC.pane == pi;
+    int cy = by + (int)(cline - tab->top), skip = 0;
+    const CSig *sg = focused && !(A.find.open && A.find.focused) && cline >= tab->top && cy < by + bh
+                   ? sig_current(tab) : NULL;
+    if (focused)
+        SG.shown = sg != NULL;
+    if (sg) {
+        bool below = cy - 1 < by || (ac && ac_above(p, cy));
+        int row = below ? cy + 1 : cy - 1;
+        if (row >= by && row < by + bh) {
+            draw_signature(s, p, tab, sg, row);
+            skip = below ? 1 : 0;
+        } else if (focused)
+            SG.shown = false;
+    }
+    if (ac)
+        draw_autocomplete(s, p, tab, skip);
 }
 
 static void draw_dialog(Screen *s);
@@ -3153,7 +3447,7 @@ static char *target_folder(void)
 /* Shows path in the explorer: opens its folder, selects it. */
 static void explorer_reveal(const char *path)
 {
-    explorer_refresh();
+    files_changed();
     char *dir = path_dir(path);
     int row = dir ? explorer_find(dir) : -1;
     if (row >= 0 && !explorer_row(row).expanded)
@@ -3661,6 +3955,7 @@ static void open_folder(const char *path)
     explorer_free();
     free(A.root);
     A.root = root;
+    cindex_open(A.root);
     if (!explorer_init(A.root)) {
         error_box("Open Folder", "Could not read the folder.");
     }
@@ -4725,7 +5020,7 @@ static void cmd_delete(void)
             (!A.docs[i]->path[n] || A.docs[i]->path[n] == '/' || A.docs[i]->path[n] == '\\'))
             A.docs[i]->is_new = true;
     free(path);
-    explorer_refresh();
+    files_changed();
     A.side_sel = clampi(A.side_sel, 0, explorer_count() - 1);
     A.side_follow = true;
 }
@@ -4848,11 +5143,14 @@ static void cmd_theme_classic(void) { A.theme = &theme_classic; }
 static void cmd_theme_dark(void) { A.theme = &theme_dark; }
 static void cmd_line_numbers(void) { A.line_numbers = !A.line_numbers; }
 static void cmd_focus_explorer(void) { toggle_explorer_focus(); }
-static void cmd_refresh(void) { explorer_refresh(); }
+static void cmd_refresh(void) { files_changed(); }
 static void cmd_font_bigger(void) { render_set_step(render_step() + 1); }
 static void cmd_font_smaller(void) { render_set_step(render_step() - 1); }
 static void cmd_font_default(void) { render_set_step(render_default_step(plat_display_scale())); }
 static void cmd_fullscreen(void) { plat_toggle_fullscreen(); }
+static void cmd_crt(void) { render_set_crt(!render_crt()); }
+static void cmd_complete(void) { ac_update(true); }
+static void cmd_param_hint(void) { SG.hidden = false; }
 static void cmd_quit(void) { A.quit = true; }
 
 /* settings.ini in a tab; saving it applies it. */
@@ -4918,6 +5216,8 @@ static const Command *commands(int *n)
         { "Edit: Add Cursor Above",          "Ctrl+Alt+Up",    cmd_cursor_above },
         { "Edit: Add Cursor Below",          "Ctrl+Alt+Down",  cmd_cursor_below },
         { "Edit: Select Next Occurrence",    "Ctrl+D",         cmd_next_occurrence },
+        { "Edit: Complete Word",             "Ctrl+Space",     cmd_complete },
+        { "Edit: Show Parameter Hints",      "Ctrl+Shift+Space", cmd_param_hint },
         { "Search: Find",                    "Ctrl+F",         cmd_find },
         { "Search: Replace",                 "Ctrl+H",         cmd_replace },
         { "Go: Go to Line...",               "Ctrl+G",         cmd_goto_line },
@@ -4943,6 +5243,7 @@ static const Command *commands(int *n)
         { "View: Smaller Font",              "Ctrl+-",         cmd_font_smaller },
         { "View: Default Font Size",         "Ctrl+0",         cmd_font_default },
         { "View: Fullscreen",                "Alt+Enter",      cmd_fullscreen },
+        { "View: Toggle CRT Effect",         "",               cmd_crt },
     };
     *n = (int)(sizeof list / sizeof list[0]);
     return list;
@@ -5104,8 +5405,11 @@ static bool handle_global_key(int key, unsigned mods)
     case 'd':
         select_next_occurrence(t);
         return true;
-    case ' ': /* Ctrl+Space: word completion */
-        ac_update(true);
+    case ' ': /* Ctrl+Space: completion; Ctrl+Shift+Space: the parameter hint again */
+        if (shift)
+            SG.hidden = false;
+        else
+            ac_update(true);
         return true;
     case 'f':
         A.find.replace = false;
@@ -5145,7 +5449,7 @@ static void handle_explorer_key(int key)
         else if (explorer_parent(A.side_sel) >= 0)
             A.side_sel = explorer_parent(A.side_sel);
         break;
-    case KEY_F5:        explorer_refresh(); break;
+    case KEY_F5:        files_changed(); break;
     case KEY_F2:        cmd_rename(); break;
     case KEY_DELETE:    cmd_delete(); break;
     case KEY_ESCAPE:    focus_pane(A.last_pane); break;
@@ -5328,8 +5632,11 @@ static void handle_editor_key(int key, unsigned mods)
         A.overwrite = !A.overwrite;
         break;
     case KEY_ESCAPE:
-        /* close find, then drop extra cursors, then drop the selection */
-        if (A.find.open && A.find.pane == A.focus) {
+        /* hide the parameter hint, close find, then drop extra cursors, then the selection */
+        if (SG.shown) {
+            sig_hide();
+            SG.shown = false;
+        } else if (A.find.open && A.find.pane == A.focus) {
             A.find.open = false;
         } else if (t->ncurs > 1) {
             Cur keep = *primary(t);
@@ -5678,7 +5985,9 @@ bool app_handle(const Event *ev)
             bool word = *ev->text != '\0';
             for (const char *c = ev->text; *c; c++)
                 word &= is_word_byte(*c);
-            if (word)
+            /* . and > (of ->) open the member list in C */
+            bool member = strcmp(ev->text, ".") == 0 || strcmp(ev->text, ">") == 0;
+            if (word || member)
                 ac_update(false);
             else
                 ac_close();
@@ -5688,8 +5997,11 @@ bool app_handle(const Event *ev)
         A.win_focused = ev->focused;
         if (!ev->focused)
             ac_close();
-        else if (!D.kind)
-            check_disk_changes();
+        else {
+            cindex_check(); /* headers may have changed outside cedit */
+            if (!D.kind)
+                check_disk_changes();
+        }
         A.blink_epoch = plat_ticks_ms();
         break;
     case EV_MOUSE_DOWN:

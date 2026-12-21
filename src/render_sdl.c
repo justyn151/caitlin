@@ -53,6 +53,15 @@ static const Step g_steps[] = {
 static int g_step = 1;
 static const char *g_capture_path;
 
+/* CRT effect: the frame is drawn into g_frame, then composed onto the window
+ * with a glow (a blurred copy, made by scaling down twice, added on top),
+ * scanlines (lined up with the font's pixel rows) and a vignette. */
+static bool g_crt;
+static SDL_Texture *g_frame, *g_half, *g_quarter, *g_vignette;
+static int g_frame_w, g_frame_h;
+static SDL_FRect *g_lines;
+static int g_nlines, g_lines_h, g_lines_scale;
+
 static SDL_Vertex *g_verts;
 static int *g_index;
 static int g_nverts, g_nindex, g_cap_quads;
@@ -120,6 +129,17 @@ bool render_init(void)
     return true;
 }
 
+static void crt_free_targets(void)
+{
+    SDL_Texture **t[] = { &g_frame, &g_half, &g_quarter };
+    for (int i = 0; i < 3; i++) {
+        if (*t[i])
+            SDL_DestroyTexture(*t[i]);
+        *t[i] = NULL;
+    }
+    g_frame_w = g_frame_h = 0;
+}
+
 void render_shutdown(void)
 {
     for (int i = 0; i < FONT_COUNT; i++) {
@@ -127,6 +147,13 @@ void render_shutdown(void)
             SDL_DestroyTexture(g_atlas[i].tex);
         g_atlas[i].tex = NULL;
     }
+    crt_free_targets();
+    if (g_vignette)
+        SDL_DestroyTexture(g_vignette);
+    g_vignette = NULL;
+    free(g_lines);
+    g_lines = NULL;
+    g_nlines = g_lines_h = 0;
     free(g_verts);
     free(g_index);
     g_verts = NULL;
@@ -283,6 +310,109 @@ static void add_cursor(const Atlas *a, const Screen *s, int x, int y, int cw, in
     }
 }
 
+void render_set_crt(bool on)
+{
+    g_crt = on;
+    if (!on)
+        crt_free_targets(); /* the memory goes back; made again when turned on */
+}
+
+bool render_crt(void)
+{
+    return g_crt;
+}
+
+static SDL_Texture *make_target(SDL_Renderer *r, int w, int h, SDL_ScaleMode mode)
+{
+    SDL_Texture *t = SDL_CreateTexture(r, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_TARGET,
+                                       w > 0 ? w : 1, h > 0 ? h : 1);
+    if (t)
+        SDL_SetTextureScaleMode(t, mode);
+    return t;
+}
+
+/* The textures for a w x h window. */
+static bool crt_targets(SDL_Renderer *r, int w, int h)
+{
+    if (g_frame && g_frame_w == w && g_frame_h == h)
+        return true;
+    crt_free_targets();
+    g_frame = make_target(r, w, h, SDL_SCALEMODE_NEAREST);
+    g_half = make_target(r, w / 2, h / 2, SDL_SCALEMODE_LINEAR);
+    g_quarter = make_target(r, w / 4, h / 4, SDL_SCALEMODE_LINEAR);
+    if (!g_frame || !g_half || !g_quarter) {
+        SDL_Log("CRT effect unavailable: %s", SDL_GetError());
+        crt_free_targets();
+        return false;
+    }
+    SDL_SetTextureBlendMode(g_frame, SDL_BLENDMODE_NONE);
+    SDL_SetTextureBlendMode(g_half, SDL_BLENDMODE_NONE);
+    SDL_SetTextureBlendMode(g_quarter, SDL_BLENDMODE_ADD);
+    g_frame_w = w;
+    g_frame_h = h;
+
+    if (!g_vignette) { /* black, transparent in the middle, darker toward the corners */
+        enum { VS = 128 };
+        uint8_t *px = calloc(VS * VS, 4);
+        if (px) {
+            for (int y = 0; y < VS; y++)
+                for (int x = 0; x < VS; x++) {
+                    float dx = ((float)x + 0.5f) / VS * 2 - 1, dy = ((float)y + 0.5f) / VS * 2 - 1;
+                    float d = dx * dx * 0.6f + dy * dy * 0.8f; /* 0 center .. ~1.4 corners */
+                    float v = d < 0.35f ? 0 : (d - 0.35f) / 1.05f;
+                    px[(y * VS + x) * 4 + 3] = (uint8_t)(v > 1 ? 255 : v * v * 150);
+                }
+            g_vignette = SDL_CreateTexture(r, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, VS, VS);
+            if (g_vignette) {
+                SDL_UpdateTexture(g_vignette, NULL, px, VS * 4);
+                SDL_SetTextureBlendMode(g_vignette, SDL_BLENDMODE_BLEND);
+                SDL_SetTextureScaleMode(g_vignette, SDL_SCALEMODE_LINEAR);
+            }
+            free(px);
+        }
+    }
+    return true;
+}
+
+/* Scanlines: the lower part of every font pixel row is darkened. */
+static void crt_scanlines(SDL_Renderer *r, int w, int h, int scale)
+{
+    int period = scale < 2 ? 2 : scale, dark = scale < 4 ? 1 : scale / 2;
+    if (g_lines_h != h || g_lines_scale != scale || !g_lines) {
+        free(g_lines);
+        g_nlines = 0;
+        g_lines = malloc(((size_t)h / (size_t)period + 1) * sizeof *g_lines);
+        if (!g_lines)
+            return;
+        for (int y = period - dark; y < h; y += period)
+            g_lines[g_nlines++] = (SDL_FRect){ 0, (float)y, (float)w, (float)dark };
+        g_lines_h = h;
+        g_lines_scale = scale;
+    }
+    for (int i = 0; i < g_nlines; i++)
+        g_lines[i].w = (float)w;
+    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderDrawColor(r, 0, 0, 0, scale < 2 ? 56 : 84);
+    SDL_RenderFillRects(r, g_lines, g_nlines);
+}
+
+/* Composes the frame onto the window with the CRT look. */
+static void crt_compose(SDL_Renderer *r, int w, int h, int scale)
+{
+    SDL_SetRenderTarget(r, g_half);
+    SDL_RenderTexture(r, g_frame, NULL, NULL);
+    SDL_SetRenderTarget(r, g_quarter);
+    SDL_RenderTexture(r, g_half, NULL, NULL);
+    SDL_SetRenderTarget(r, NULL);
+
+    SDL_RenderTexture(r, g_frame, NULL, NULL);
+    SDL_SetTextureColorModFloat(g_quarter, 0.28f, 0.28f, 0.28f); /* glow */
+    SDL_RenderTexture(r, g_quarter, NULL, NULL);
+    crt_scanlines(r, w, h, scale);
+    if (g_vignette)
+        SDL_RenderTexture(r, g_vignette, NULL, NULL);
+}
+
 void render_screen(const Screen *s, uint32_t clear_rgb)
 {
     SDL_Renderer *r = sdl_renderer();
@@ -291,12 +421,20 @@ void render_screen(const Screen *s, uint32_t clear_rgb)
     const Font *f = a->font;
     int cw = f->width * st->scale, ch = f->height * st->scale;
 
+    int out_w = 0, out_h = 0;
+    bool crt = false;
+    if (g_crt && SDL_GetRenderOutputSize(r, &out_w, &out_h) && out_w > 0 && out_h > 0 &&
+        crt_targets(r, out_w, out_h))
+        crt = SDL_SetRenderTarget(r, g_frame);
+
     SDL_SetRenderDrawColor(r, (clear_rgb >> 16) & 0xFF, (clear_rgb >> 8) & 0xFF,
                            clear_rgb & 0xFF, 255);
     SDL_RenderClear(r);
 
     /* worst case per cell: background, glyph, bold copy, extra cursor; plus the cursor */
     if (!s->cells || !reserve(s->cols * s->rows * 4 + 1)) {
+        if (crt)
+            SDL_SetRenderTarget(r, NULL);
         SDL_RenderPresent(r);
         return;
     }
@@ -336,6 +474,8 @@ void render_screen(const Screen *s, uint32_t clear_rgb)
 
     if (g_nindex > 0)
         SDL_RenderGeometry(r, a->tex, g_verts, g_nverts, g_index, g_nindex);
+    if (crt)
+        crt_compose(r, out_w, out_h, st->scale);
 
     if (g_capture_path) {
         SDL_Surface *shot = SDL_RenderReadPixels(r, NULL);

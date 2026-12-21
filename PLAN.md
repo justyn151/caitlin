@@ -89,6 +89,9 @@ Source files (✓ = exists):
 | ✓ `settings.h/.c` | `settings.ini` in the user config folder: window, font size, theme, … |
 | ✓ `app.h/.c` | workbench + editing commands |
 | ✓ `main.c` | startup, arguments, event loop (drain events → draw once), save settings |
+| ✓ `cparse.h/.c` | small C parser: tokens, `#if` evaluation, declarations, structs, function bodies, locals on demand (no macro expansion) |
+| ✓ `csense.h/.c` | queries: type of an expression before `.`/`->`, members, the call around the cursor and its parameter (tested in `tests/test_csense.c`) |
+| ✓ `cindex.h/.c` | the folder's C files and the headers they include (followed anywhere in the folder), built-in libc, reparsed on change |
 | `commands.c` | upcoming (with the command palette) |
 
 A terminal backend (`cedit -t`, for SSH) could be added later as another platform file.
@@ -317,7 +320,11 @@ blinking at 530 ms while the window has focus, steady when it doesn't.
       Open Folder (Ctrl+Shift+O), swap-file crash recovery, large files (lazy line index:
       indenting all 600k lines of a 58 MB file takes ~1 s; find counts are cached).
 
-**Maybe later**: key remapping in settings.ini, terminal backend, CRT effect, Unicode
+- [x] **M8 — Code sense & CRT**: own C parser (no clangd) for member lists after `.`/`->`,
+      completion with types and prototypes, parameter hints in calls; CRT effect (off by
+      default): render target + quarter-size glow, scanlines on font pixel rows, vignette.
+
+**Maybe later**: key remapping in settings.ini, terminal backend, Unicode
 wide characters, a macOS `.app` bundle.
 
 ## Risks / notes

@@ -25,8 +25,15 @@ keys you already know (Ctrl+S, Ctrl+C, Ctrl+Z…), and runs on Windows, Linux an
 - **Command palette** (Ctrl+Shift+P or F1) with every command, **quick open** (Ctrl+P),
   Go to Line, Save As, Replace, and new/rename/delete in the explorer, in Turbo-style
   dialogs with drop shadows.
-- **Word completion**: suggests words from your open files (plus C keywords and common
-  library names) as you type; Tab or Enter accepts.
+- **C code sense, no clangd**: a small built-in C parser indexes the folder (and the headers
+  it includes, wherever they are, plus the C library). After `.` or `->` it lists the
+  struct's members with their types; completion shows each function's prototype and each
+  variable's type; inside a call, a line above the cursor shows the parameters with the
+  current one highlighted (Esc hides it, Ctrl+Shift+Space brings it back). It parses about
+  120 MB of C a second and gets 95-98% of member lists right in cedit and SDL (none wrong;
+  the rest it leaves out, e.g. inside macros).
+- **CRT effect** (off by default): scanlines, a soft glow and dark corners. F1 > *View:
+  Toggle CRT Effect*, or `crt_effect=1` in the settings.
 - **Multiple cursors**: Ctrl+D (next occurrence), Alt+click, Ctrl+Alt+Up/Down.
 - **Build and run** with F9 / Ctrl+F9; errors are listed in a panel and F8 jumps to them.
 - **Never lose work**: crash-safe saves, and if cedit or the computer crashes, unsaved
@@ -99,7 +106,8 @@ You can also drop files onto the window.
 | Ctrl+Left / Right, Ctrl+Backspace / Delete | Move / delete by word |
 | Ctrl+Up / Down | Jump to the previous / next blank line (block by block) |
 | Alt+Up / Down | Scroll without moving the cursor |
-| Ctrl+Space | Word completion |
+| Ctrl+Space | Completion (opens by itself while typing, and after `.` `->` in C) |
+| Ctrl+Shift+Space | Show the parameter hint again |
 | Ctrl+/ | Comment / uncomment lines |
 | Tab / Shift+Tab (lines selected) | Indent / outdent |
 | Ctrl+Shift+\ | Jump to the matching bracket |
@@ -141,7 +149,7 @@ end-of-file), so run interactive programs from a terminal.
 ## Settings
 
 F1 > **Open Settings** opens `settings.ini` in the editor; saving it applies the changes
-right away. It holds the theme, font size, tab width, line numbers, autocomplete, cursor
+right away. It holds the theme, font size, tab width, line numbers, autocomplete, CRT effect, cursor
 blink, whether to reopen the last session, and the window size. It lives in
 `%APPDATA%\cedit` on Windows, `~/.local/share/cedit` on Linux and `~/Library/Application
 Support/cedit` on macOS, next to the recent files lists and `projects.ini` (per-folder build

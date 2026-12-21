@@ -40,6 +40,7 @@ const Theme theme_classic = {
 
     .dialog_bg = 0x00AAAA,
     .dialog_fg = 0x000000,
+    .dialog_hint = 0x000080,
 
     .error = 0xFF5555,
     .warning = 0x55FFFF,
@@ -85,6 +86,7 @@ const Theme theme_dark = {
 
     .dialog_bg = 0xAAAAAA,
     .dialog_fg = 0x000000,
+    .dialog_hint = 0x1C3F94,
 
     .error = 0xFF6B6B,
     .warning = 0xE5C07B,

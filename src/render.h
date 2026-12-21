@@ -30,6 +30,10 @@ void render_cell_size(int *w, int *h);
  * right and bottom edges, which aren't a whole cell. */
 void render_screen(const Screen *s, uint32_t clear_rgb);
 
+/* CRT look: scanlines, a soft glow and darker corners, like an old monitor. */
+void render_set_crt(bool on);
+bool render_crt(void);
+
 /* Saves the next rendered frame as a PNG (for testing). */
 void render_capture_next_frame(const char *png_path);
 

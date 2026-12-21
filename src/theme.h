@@ -30,6 +30,7 @@ typedef struct {
 
     /* dialogs (palette, prompts) */
     uint32_t dialog_bg, dialog_fg;
+    uint32_t dialog_hint;                   /* secondary text: types in the completion list */
 
     /* output panel: compiler errors and warnings */
     uint32_t error, warning;

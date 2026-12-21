@@ -28,7 +28,7 @@ void settings_load(Settings *s)
 {
     memset(s, 0, sizeof *s);
     s->line_numbers = -1;
-    s->autocomplete = s->cursor_blink = s->restore_session = -1;
+    s->autocomplete = s->cursor_blink = s->restore_session = s->crt = -1;
 
     char *path = config_file("settings.ini");
     char *text = NULL;
@@ -69,6 +69,7 @@ void settings_load(Settings *s)
         else if (strcmp(key, "autocomplete") == 0) s->autocomplete = iv ? 1 : 0;
         else if (strcmp(key, "cursor_blink") == 0) s->cursor_blink = iv ? 1 : 0;
         else if (strcmp(key, "restore_session") == 0) s->restore_session = iv ? 1 : 0;
+        else if (strcmp(key, "crt_effect") == 0) s->crt = iv ? 1 : 0;
     }
     if (have == 15) {
         s->has_window = true;
@@ -104,8 +105,12 @@ void settings_save(const Settings *s)
         "# Columns per tab stop, and per indent level when a file is indented with spaces (1-8).\n"
         "tab_width=%d\n"
         "\n"
-        "# Word completion: 1 = pops up while you type, 0 = only with Ctrl+Space.\n"
+        "# Completion: 1 = pops up while you type (and after . and -> in C), 0 = only with\n"
+        "# Ctrl+Space. Parameter hints show in calls either way (Esc hides one).\n"
         "autocomplete=%d\n"
+        "\n"
+        "# CRT effect: scanlines and a soft glow, like an old monitor. 1 = on, 0 = off.\n"
+        "crt_effect=%d\n"
         "\n"
         "# Cursor: 1 = blinks, 0 = steady.\n"
         "cursor_blink=%d\n"
@@ -119,7 +124,8 @@ void settings_save(const Settings *s)
         "# Window position and size, saved when cedit closes.\n"
         "window_x=%d\nwindow_y=%d\nwindow_w=%d\nwindow_h=%d\nwindow_maximized=%d\n",
         s->theme[0] ? s->theme : "Classic", s->font_height, s->line_numbers > 0 ? 1 : 0,
-        s->tab_width > 0 ? s->tab_width : 4, s->autocomplete != 0 ? 1 : 0, s->cursor_blink != 0 ? 1 : 0,
+        s->tab_width > 0 ? s->tab_width : 4, s->autocomplete != 0 ? 1 : 0, s->crt > 0 ? 1 : 0,
+        s->cursor_blink != 0 ? 1 : 0,
         s->restore_session != 0 ? 1 : 0, s->sidebar_w,
         s->window.x, s->window.y, s->window.w, s->window.h, s->window.maximized ? 1 : 0);
     char err[256];

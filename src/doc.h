@@ -51,6 +51,7 @@ typedef struct Doc {
     bool modified;      /* differs from the last save (follows undo/redo) */
     bool is_new;        /* file didn't exist yet; created on first save */
     int64_t disk_stamp; /* file's modification stamp when last read or saved */
+    unsigned version;   /* changes with every edit (undo and redo too) */
 
     UndoTxn *undo, *redo;
     int nundo, undo_cap, nredo, redo_cap;
