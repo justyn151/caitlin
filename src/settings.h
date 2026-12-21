@@ -1,5 +1,5 @@
 /* settings.h - remembered between runs: window geometry, font size, theme...
- * Stored as key=value lines in <config dir>/settings.ini. */
+ * Stored as key=value lines in <config dir>/settings.ini, which the user may edit. */
 #ifndef CEDIT_SETTINGS_H
 #define CEDIT_SETTINGS_H
 
@@ -14,8 +14,14 @@ typedef struct {
     char theme[32];     /* theme name, "" = default */
     int line_numbers;   /* 1/0, -1 = default */
     int sidebar_w;      /* explorer width in columns, 0 = automatic */
+    int tab_width;      /* columns per tab stop, 0 = default (4) */
+    int autocomplete;   /* 1/0, -1 = default (on) */
+    int cursor_blink;   /* 1/0, -1 = default (on) */
+    int restore_session; /* 1/0, -1 = default (on) */
 } Settings;
 
+/* settings.ini's full path (malloc'd), or NULL. */
+char *settings_file(void);
 void settings_load(Settings *s);
 void settings_save(const Settings *s);
 

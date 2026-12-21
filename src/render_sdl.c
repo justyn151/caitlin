@@ -178,10 +178,13 @@ int render_step_height(int step)
 
 int render_step_for_height(int height)
 {
-    for (int i = 0; i < STEP_COUNT; i++)
-        if (render_step_height(i) == height)
-            return i;
-    return -1;
+    if (height <= 0)
+        return -1;
+    int best = 0; /* the nearest step: the value may be typed by hand */
+    for (int i = 1; i < STEP_COUNT; i++)
+        if (abs(render_step_height(i) - height) < abs(render_step_height(best) - height))
+            best = i;
+    return best;
 }
 
 const char *render_step_name(int step)

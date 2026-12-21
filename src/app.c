@@ -24,7 +24,7 @@
 #define MAX_DOCS      256
 #define MAX_TABS      32
 #define MAX_PANES     2
-#define TAB_WIDTH     4
+#define TAB_WIDTH     (A.tab_width) /* columns per tab stop: tab_width in settings */
 #define SIDEBAR_MIN_W 16
 #define SIDEBAR_MAX_W 30
 #define MIN_PANE_COLS 10
@@ -93,6 +93,10 @@ static struct {
     bool win_focused;
     uint64_t blink_epoch;
     bool overwrite;     /* Insert key: overwrite mode */
+    int tab_width;      /* settings: columns per tab stop */
+    bool blink;         /* settings: the cursor blinks */
+    bool autocomplete;  /* settings: the completion list opens by itself */
+    bool restore_session; /* settings: reopen a folder's files */
     bool quit;          /* the Quit command was chosen */
 
     /* find bar */
@@ -623,7 +627,7 @@ static size_t line_indent(Doc *d, size_t line, size_t *start)
 
 static const char *indent_unit(Doc *d, size_t *n)
 {
-    *n = d->indent_tabs ? 1 : TAB_WIDTH;
+    *n = d->indent_tabs ? 1 : (size_t)TAB_WIDTH;
     return d->indent_tabs ? "\t" : "        ";
 }
 
@@ -859,11 +863,17 @@ static void open_in_pane(int pane, int doc)
     p->active = p->ntabs++;
 }
 
+static void reload_settings(void);
+static bool is_settings_file(const char *path);
+
 static bool save_doc(Doc *d)
 {
     char err[512];
-    if (doc_save(d, err, sizeof err))
+    if (doc_save(d, err, sizeof err)) {
+        if (is_settings_file(d->path))
+            reload_settings();
         return true;
+    }
     char msg[1024];
     snprintf(msg, sizeof msg, "Could not save %s.\n\n%s\n\nThe file on disk was not changed.", d->path, err);
     error_box("Save failed", msg);
@@ -1033,7 +1043,7 @@ static void del_fn(Tab *t, Cur *c, int i, Edit *e, void *ctx)
         if (buf_at(&d->buf, p) != ' ')
             return;
     size_t col = c->head - ls;
-    e->start = c->head - (col % TAB_WIDTH ? col % TAB_WIDTH : TAB_WIDTH);
+    e->start = c->head - (col % (size_t)TAB_WIDTH ? col % (size_t)TAB_WIDTH : (size_t)TAB_WIDTH);
 }
 
 static void delete_chars(Tab *t, bool forward, bool word)
@@ -1230,7 +1240,7 @@ static bool outdent_line_fn(Doc *d, size_t line, void *ctx, LineEdit *out)
     if (ls < end && buf_at(&d->buf, ls) == '\t')
         n = 1;
     else
-        while (n < TAB_WIDTH && ls + n < end && buf_at(&d->buf, ls + n) == ' ')
+        while (n < (size_t)TAB_WIDTH && ls + n < end && buf_at(&d->buf, ls + n) == ' ')
             n++;
     if (n == 0)
         return false;
@@ -1942,6 +1952,8 @@ static void ac_update(bool manual)
     Tab *t = focused_tab();
     bool was_open = AC.open;
     ac_close();
+    if (!manual && !was_open && !A.autocomplete)
+        return; /* turned off in settings: Ctrl+Space only */
     if (!t)
         return;
     Doc *d = tab_doc(t);
@@ -2074,6 +2086,10 @@ bool app_init(const char *root, int nfiles, char **files)
     memset(&A, 0, sizeof A);
     A.theme = &theme_classic;
     A.sidebar = true;
+    A.tab_width = 4;
+    A.blink = true;
+    A.autocomplete = true;
+    A.restore_session = true;
     A.line_numbers = false;
     A.split_frac = 0.5f;
     A.win_focused = true;
@@ -2141,16 +2157,49 @@ void app_shutdown(void)
     memset(&A, 0, sizeof A);
 }
 
+static bool same_nocase(const char *a, const char *b)
+{
+    while (*a && tolower((unsigned char)*a) == tolower((unsigned char)*b))
+        a++, b++;
+    return *a == *b;
+}
+
 void app_apply_settings(const Settings *s)
 {
-    if (strcmp(s->theme, theme_dark.name) == 0 || strcmp(s->theme, "Phosphor") == 0) /* Dark replaced it */
+    if (same_nocase(s->theme, theme_dark.name) || same_nocase(s->theme, "Phosphor")) /* Dark replaced it */
         A.theme = &theme_dark;
-    else if (strcmp(s->theme, theme_classic.name) == 0)
+    else if (same_nocase(s->theme, theme_classic.name))
         A.theme = &theme_classic;
     if (s->line_numbers >= 0)
         A.line_numbers = s->line_numbers != 0;
-    if (s->sidebar_w > 0)
-        A.side_w = s->sidebar_w;
+    A.side_w = s->sidebar_w > 0 ? s->sidebar_w : 0;
+    A.tab_width = s->tab_width > 0 ? clampi(s->tab_width, 1, 8) : 4;
+    A.autocomplete = s->autocomplete != 0;
+    A.blink = s->cursor_blink != 0;
+    A.restore_session = s->restore_session != 0;
+}
+
+/* settings.ini was saved from the editor: apply it now. */
+static void reload_settings(void)
+{
+    Settings s;
+    settings_load(&s);
+    app_apply_settings(&s);
+    int step = render_step_for_height(s.font_height);
+    if (step >= 0)
+        render_set_step(step);
+    for (int p = 0; p < MAX_PANES; p++) /* columns moved if the tab width changed */
+        for (int i = 0; i < A.panes[p].ntabs; i++)
+            A.panes[p].tabs[i].follow = true;
+}
+
+static bool is_settings_file(const char *path)
+{
+    char *f = settings_file(), *full = f ? plat_full_path(f) : NULL;
+    bool same = full && strcmp(full, path) == 0;
+    free(f);
+    free(full);
+    return same;
 }
 
 void app_store_settings(Settings *s)
@@ -2392,7 +2441,7 @@ static void draw_find_box(Screen *s, Pane *p, Doc *d, Tab *tab, bool focused)
 
     if (focused && A.find.focused) {
         uint64_t since = plat_ticks_ms() - A.blink_epoch;
-        s->cursor_visible = !A.win_focused || (since / BLINK_MS) % 2 == 0;
+        s->cursor_visible = !A.blink || !A.win_focused || (since / BLINK_MS) % 2 == 0;
         s->cursor_block = false;
         s->cursor_x = fx + (A.find.field == 1 ? rw : tw);
         s->cursor_y = box.y + 1 + (A.find.field == 1);
@@ -2548,7 +2597,7 @@ static void draw_pane(Screen *s, int pi, bool focused)
         if (cline >= tab->top && sy < bh && sx >= 0 && sx < tw) {
             /* blink while the window has focus; steady when it doesn't */
             uint64_t since = plat_ticks_ms() - A.blink_epoch;
-            s->cursor_visible = !A.win_focused || (since / BLINK_MS) % 2 == 0;
+            s->cursor_visible = !A.blink || !A.win_focused || (since / BLINK_MS) % 2 == 0;
             s->cursor_block = A.overwrite;
             s->cursor_x = p->text_x + sx;
             s->cursor_y = by + sy;
@@ -3289,7 +3338,7 @@ static void draw_dialog(Screen *s)
     }
     screen_text(s, fx + 1, y + 1, fw - 1, shown, t->text, t->bg, 0);
     uint64_t since = plat_ticks_ms() - A.blink_epoch;
-    s->cursor_visible = !A.win_focused || (since / BLINK_MS) % 2 == 0;
+    s->cursor_visible = !A.blink || !A.win_focused || (since / BLINK_MS) % 2 == 0;
     s->cursor_block = false;
     s->cursor_x = fx + 1 + tw;
     s->cursor_y = y + 1;
@@ -4182,6 +4231,25 @@ static void cmd_font_default(void) { render_set_step(render_default_step(plat_di
 static void cmd_fullscreen(void) { plat_toggle_fullscreen(); }
 static void cmd_quit(void) { A.quit = true; }
 
+/* settings.ini in a tab; saving it applies it. */
+static void cmd_open_settings(void)
+{
+    char *path = settings_file(), *full = path ? plat_full_path(path) : NULL;
+    if (full && find_doc(full) < 0) { /* refresh it first: current values, every option explained */
+        Settings s;
+        settings_load(&s);
+        plat_get_window_rect(&s.window);
+        s.has_window = true;
+        s.font_height = render_step_height(render_step());
+        app_store_settings(&s);
+        settings_save(&s);
+    }
+    if (full)
+        open_path_in_pane(full);
+    free(full);
+    free(path);
+}
+
 static void cmd_toggle_explorer(void)
 {
     A.sidebar = !A.sidebar;
@@ -4213,6 +4281,7 @@ static const Command *commands(int *n)
         { "File: Rename (explorer)...",      "F2",             cmd_rename },
         { "File: Delete (explorer)...",      "Delete",         cmd_delete },
         { "File: Refresh Explorer",          "F5",             cmd_refresh },
+        { "File: Open Settings",             "",               cmd_open_settings },
         { "File: Quit",                      "Alt+F4",         cmd_quit },
         { "Edit: Undo",                      "Ctrl+Z",         cmd_undo },
         { "Edit: Redo",                      "Ctrl+Y",         cmd_redo },
@@ -4899,7 +4968,7 @@ int app_timeout_ms(void)
         int blink = (int)(BLINK_MS - since % BLINK_MS);
         return blink < 30 ? blink : 30;
     }
-    if (!A.win_focused || !focused_tab())
+    if (!A.blink || !A.win_focused || !focused_tab())
         return -1; /* no blinking cursor visible: sleep until an event */
     uint64_t since = plat_ticks_ms() - A.blink_epoch;
     return (int)(BLINK_MS - since % BLINK_MS);

@@ -19,10 +19,16 @@ static char *config_file(const char *name)
     return p;
 }
 
+char *settings_file(void)
+{
+    return config_file("settings.ini");
+}
+
 void settings_load(Settings *s)
 {
     memset(s, 0, sizeof *s);
     s->line_numbers = -1;
+    s->autocomplete = s->cursor_blink = s->restore_session = -1;
 
     char *path = config_file("settings.ini");
     char *text = NULL;
@@ -39,7 +45,15 @@ void settings_load(Settings *s)
         if (!eq || line[0] == '#' || line[0] == ';')
             continue;
         *eq = '\0';
-        const char *key = line, *val = eq + 1;
+        char *key = line, *val = eq + 1;
+        while (*key == ' ' || *key == '\t') /* hand-edited: allow spaces around = */
+            key++;
+        for (char *e = eq; e > key && (e[-1] == ' ' || e[-1] == '\t');)
+            *--e = '\0';
+        while (*val == ' ' || *val == '\t')
+            val++;
+        for (char *e = val + strlen(val); e > val && (e[-1] == ' ' || e[-1] == '\t');)
+            *--e = '\0';
         int iv = atoi(val);
 
         if (strcmp(key, "window_x") == 0)          { wx = iv; have |= 1; }
@@ -51,6 +65,10 @@ void settings_load(Settings *s)
         else if (strcmp(key, "theme") == 0)        snprintf(s->theme, sizeof s->theme, "%s", val);
         else if (strcmp(key, "line_numbers") == 0) s->line_numbers = iv ? 1 : 0;
         else if (strcmp(key, "sidebar_width") == 0) s->sidebar_w = iv;
+        else if (strcmp(key, "tab_width") == 0)    s->tab_width = iv;
+        else if (strcmp(key, "autocomplete") == 0) s->autocomplete = iv ? 1 : 0;
+        else if (strcmp(key, "cursor_blink") == 0) s->cursor_blink = iv ? 1 : 0;
+        else if (strcmp(key, "restore_session") == 0) s->restore_session = iv ? 1 : 0;
     }
     if (have == 15) {
         s->has_window = true;
@@ -65,13 +83,45 @@ void settings_save(const Settings *s)
     if (!path)
         return;
 
-    char text[1024];
+    char text[4096];
     int n = snprintf(text, sizeof text,
-                     "# cedit settings (written automatically)\n"
-                     "window_x=%d\nwindow_y=%d\nwindow_w=%d\nwindow_h=%d\nwindow_maximized=%d\n"
-                     "font_height=%d\ntheme=%s\nline_numbers=%d\nsidebar_width=%d\n",
-                     s->window.x, s->window.y, s->window.w, s->window.h, s->window.maximized ? 1 : 0,
-                     s->font_height, s->theme, s->line_numbers > 0 ? 1 : 0, s->sidebar_w);
+        "# cedit settings\n"
+        "#\n"
+        "# Change a value and save (Ctrl+S): it applies right away. Open this file with\n"
+        "# F1 > \"Open Settings\". cedit also writes it when it closes (window position,\n"
+        "# font size, theme...).\n"
+        "\n"
+        "# Classic (blue) or Dark (black). Ctrl+T switches.\n"
+        "theme=%s\n"
+        "\n"
+        "# Text size: character height in pixels, one of 14 16 20 28 32 40 48 56 60 64 80 96.\n"
+        "# Ctrl+Plus / Ctrl+Minus change it.\n"
+        "font_height=%d\n"
+        "\n"
+        "# Line numbers: 1 = shown, 0 = hidden (Ctrl+Shift+L).\n"
+        "line_numbers=%d\n"
+        "\n"
+        "# Columns per tab stop, and per indent level when a file is indented with spaces (1-8).\n"
+        "tab_width=%d\n"
+        "\n"
+        "# Word completion: 1 = pops up while you type, 0 = only with Ctrl+Space.\n"
+        "autocomplete=%d\n"
+        "\n"
+        "# Cursor: 1 = blinks, 0 = steady.\n"
+        "cursor_blink=%d\n"
+        "\n"
+        "# Reopen the files you had open when you open a folder again: 1 = yes, 0 = no.\n"
+        "restore_session=%d\n"
+        "\n"
+        "# Explorer width in columns, 0 = automatic (drag its edge to change it).\n"
+        "sidebar_width=%d\n"
+        "\n"
+        "# Window position and size, saved when cedit closes.\n"
+        "window_x=%d\nwindow_y=%d\nwindow_w=%d\nwindow_h=%d\nwindow_maximized=%d\n",
+        s->theme[0] ? s->theme : "Classic", s->font_height, s->line_numbers > 0 ? 1 : 0,
+        s->tab_width > 0 ? s->tab_width : 4, s->autocomplete != 0 ? 1 : 0, s->cursor_blink != 0 ? 1 : 0,
+        s->restore_session != 0 ? 1 : 0, s->sidebar_w,
+        s->window.x, s->window.y, s->window.w, s->window.h, s->window.maximized ? 1 : 0);
     char err[256];
     if (n > 0 && (size_t)n < sizeof text)
         plat_write_file_atomic(path, text, (size_t)n, err, sizeof err);
