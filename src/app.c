@@ -2027,8 +2027,8 @@ void app_shutdown(void)
 
 void app_apply_settings(const Settings *s)
 {
-    if (strcmp(s->theme, theme_phosphor.name) == 0)
-        A.theme = &theme_phosphor;
+    if (strcmp(s->theme, theme_dark.name) == 0 || strcmp(s->theme, "Phosphor") == 0) /* Dark replaced it */
+        A.theme = &theme_dark;
     else if (strcmp(s->theme, theme_classic.name) == 0)
         A.theme = &theme_classic;
     if (s->line_numbers >= 0)
@@ -3972,7 +3972,7 @@ static void cmd_find(void) { A.find.replace = false; open_find(); }
 static void cmd_replace(void) { open_replace(); }
 static void cmd_close_tab(void) { close_focused_tab(); }
 static void cmd_theme_classic(void) { A.theme = &theme_classic; }
-static void cmd_theme_phosphor(void) { A.theme = &theme_phosphor; }
+static void cmd_theme_dark(void) { A.theme = &theme_dark; }
 static void cmd_line_numbers(void) { A.line_numbers = !A.line_numbers; }
 static void cmd_focus_explorer(void) { toggle_explorer_focus(); }
 static void cmd_refresh(void) { explorer_refresh(); }
@@ -4036,7 +4036,7 @@ static const Command *commands(int *n)
         { "Build: Set Build Command...",     "",               cmd_set_build_command },
         { "Build: Set Run Command...",       "",               cmd_set_run_command },
         { "View: Theme Classic (blue)",      "Ctrl+T",         cmd_theme_classic },
-        { "View: Theme Phosphor (green)",    "Ctrl+T",         cmd_theme_phosphor },
+        { "View: Theme Dark (black)",        "Ctrl+T",         cmd_theme_dark },
         { "View: Toggle Line Numbers",       "Ctrl+Shift+L",   cmd_line_numbers },
         { "View: Toggle Explorer",           "Ctrl+B",         cmd_toggle_explorer },
         { "View: Toggle Output Panel",       "Ctrl+J",         cmd_toggle_output },
@@ -4098,7 +4098,7 @@ static bool handle_global_key(int key, unsigned mods)
         render_set_step(render_default_step(plat_display_scale()));
         return true;
     case 't': /* temporary until the command palette (M5) */
-        A.theme = A.theme == &theme_classic ? &theme_phosphor : &theme_classic;
+        A.theme = A.theme == &theme_classic ? &theme_dark : &theme_classic;
         return true;
     case 'l': /* temporary until the command palette (M5) */
         if (!shift)

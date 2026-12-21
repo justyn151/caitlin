@@ -36,6 +36,6 @@ typedef struct {
 } Theme;
 
 extern const Theme theme_classic;
-extern const Theme theme_phosphor;
+extern const Theme theme_dark;
 
 #endif
