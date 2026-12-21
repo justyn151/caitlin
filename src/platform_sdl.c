@@ -162,6 +162,18 @@ bool plat_is_dir(const char *path)
 
 char *plat_config_dir(void)
 {
+    const char *env = SDL_getenv("CEDIT_CONFIG_DIR"); /* another settings folder (tests, portable use) */
+    if (env && *env) {
+        size_t n = strlen(env);
+        char *p = malloc(n + 2);
+        if (p) {
+            memcpy(p, env, n + 1);
+            if (env[n - 1] != '/' && env[n - 1] != '\\')
+                strcpy(p + n, "/");
+            SDL_CreateDirectory(p);
+        }
+        return p;
+    }
     char *s = SDL_GetPrefPath(NULL, "cedit");
     if (!s)
         return NULL;

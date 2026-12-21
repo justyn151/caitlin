@@ -29,4 +29,8 @@ void proc_kill(Proc *p);
 /* Stops the process if it still runs, and frees it. */
 void proc_free(Proc *p);
 
+/* This program's process id, and whether another process is still running. */
+long proc_self_pid(void);
+bool proc_pid_alive(long pid);
+
 #endif

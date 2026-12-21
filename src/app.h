@@ -31,6 +31,14 @@ int app_timeout_ms(void);
  * message boxes that wait for an answer. */
 void app_set_redraw(void (*fn)(void));
 
+/* Once the window is up: reopens the folder's last session (restore: no
+ * files were named on the command line) and offers to recover unsaved
+ * changes left by a crash. */
+void app_start(bool restore);
+
+/* At a normal exit: remembers the open files and the recent lists. */
+void app_save_session(void);
+
 /* Collects output of a running build or program. Returns true if the screen
  * changed. Call it whenever the event loop wakes up. */
 bool app_poll(void);

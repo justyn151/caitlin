@@ -191,6 +191,22 @@ void proc_free(Proc *p)
     free(p);
 }
 
+long proc_self_pid(void)
+{
+    return (long)GetCurrentProcessId();
+}
+
+bool proc_pid_alive(long pid)
+{
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
+    if (!h)
+        return GetLastError() == ERROR_ACCESS_DENIED; /* exists, but not ours to look at */
+    DWORD code = 0;
+    bool alive = GetExitCodeProcess(h, &code) && code == STILL_ACTIVE;
+    CloseHandle(h);
+    return alive;
+}
+
 #else /* POSIX */
 
 #include <errno.h>
@@ -297,6 +313,16 @@ void proc_free(Proc *p)
     }
     close(p->fd);
     free(p);
+}
+
+long proc_self_pid(void)
+{
+    return (long)getpid();
+}
+
+bool proc_pid_alive(long pid)
+{
+    return pid > 0 && (kill((pid_t)pid, 0) == 0 || errno == EPERM);
 }
 
 #endif

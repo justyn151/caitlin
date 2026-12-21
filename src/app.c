@@ -168,9 +168,26 @@ static struct {
     char *build_cmd, *run_cmd; /* this project's commands, NULL = default */
 } O;
 
+/* Recently opened files and folders, newest first (recent_files.txt, recent_folders.txt). */
+#define RECENT_MAX 50
+static struct {
+    char *files[RECENT_MAX], *dirs[RECENT_MAX];
+    int nfiles, ndirs;
+} R;
+
 static void dlg_close(void);
 static void draw_output(Screen *s);
+static void recent_push(char **list, int *n, const char *path);
 static void out_clear(void);
+static void swap_changed(Doc *d);
+static void swap_forget(int i);
+static void swap_tick(void);
+static void swap_recover(void);
+static void recent_file_opened(const char *path);
+static void recent_load(const char *name, char **list, int *n);
+static void recent_free(void);
+static char *normalize_root(const char *root);
+static void set_title(void);
 
 /* ---- small helpers -------------------------------------------------------------- */
 
@@ -769,6 +786,7 @@ static void on_doc_change(Doc *d, size_t pos, size_t ndel, size_t nins)
                 t->curs[k].anchor = map_pos(t->curs[k].anchor, pos, ndel, nins);
             }
         }
+    swap_changed(d);
 }
 
 /* ---- documents and tabs -------------------------------------------------------------- */
@@ -788,6 +806,8 @@ static int open_doc(const char *path)
 {
     char *full = plat_full_path(path);
     int i = open_doc_raw(full ? full : path);
+    if (i >= 0)
+        recent_file_opened(A.docs[i]->path);
     free(full);
     return i;
 }
@@ -870,6 +890,9 @@ static bool save_doc(Doc *d)
 {
     char err[512];
     if (doc_save(d, err, sizeof err)) {
+        for (int i = 0; i < MAX_DOCS; i++)
+            if (A.docs[i] == d)
+                swap_forget(i);
         if (is_settings_file(d->path))
             reload_settings();
         return true;
@@ -910,6 +933,7 @@ static bool close_tab(int pane, int idx)
         p->active--;
 
     if (views_of(doc) == 0) {
+        swap_forget(doc);
         doc_close(d);
         A.docs[doc] = NULL;
     }
@@ -2096,16 +2120,9 @@ bool app_init(const char *root, int nfiles, char **files)
     A.blink_epoch = plat_ticks_ms();
     doc_set_change_hook(on_doc_change);
 
-    A.root = plat_full_path(root); /* "." shows as the folder's real name */
-    if (!A.root)
-        A.root = dup_str(root);
+    A.root = normalize_root(root);
     if (!A.root)
         return false;
-    /* drop trailing separators ("C:\proj\" -> "C:\proj"), but keep "/" and "C:\" */
-    size_t rl = strlen(A.root);
-    while (rl > 1 && (A.root[rl - 1] == '/' || A.root[rl - 1] == '\\') &&
-           !(rl == 3 && A.root[1] == ':'))
-        A.root[--rl] = '\0';
     if (!explorer_init(A.root))
         return false;
     memset(&O, 0, sizeof O);
@@ -2122,14 +2139,18 @@ bool app_init(const char *root, int nfiles, char **files)
     A.panes[0].active = 0;
     A.focus = 0;
 
-    char title[256];
-    snprintf(title, sizeof title, "cedit - %s", explorer_row(0).name);
-    plat_set_title(title);
+    recent_load("recent_files.txt", R.files, &R.nfiles);
+    recent_load("recent_folders.txt", R.dirs, &R.ndirs);
+    recent_push(R.dirs, &R.ndirs, A.root);
+    set_title();
     return true;
 }
 
 void app_shutdown(void)
 {
+    for (int i = 0; i < MAX_DOCS; i++) /* a normal exit: the swap copies go */
+        swap_forget(i);
+    recent_free();
     for (int p = 0; p < MAX_PANES; p++)
         for (int i = 0; i < A.panes[p].ntabs; i++)
             free(A.panes[p].tabs[i].curs);
@@ -2759,8 +2780,9 @@ static void resize_key(int key)
     }
 }
 
-/* Asks about unsaved documents before quitting. Returns true if cedit may quit. */
-static bool confirm_quit(void)
+/* Asks about unsaved documents before they go away (question: what to do).
+ * Returns true if it may go ahead. */
+static bool confirm_unsaved(const char *question)
 {
     char names[1024] = "";
     int count = 0;
@@ -2776,8 +2798,8 @@ static bool confirm_quit(void)
         return true;
 
     char msg[1200];
-    snprintf(msg, sizeof msg, "%d file%s with unsaved changes:\n%s\n\nSave before closing?",
-             count, count == 1 ? " has" : "s have", names);
+    snprintf(msg, sizeof msg, "%d file%s with unsaved changes:\n%s\n\n%s",
+             count, count == 1 ? " has" : "s have", names, question);
     const char *buttons[] = { "Save All", "Don't Save", "Cancel" };
     int r = ask("Unsaved changes", msg, buttons, 3);
     if (r == 1)
@@ -2788,6 +2810,11 @@ static bool confirm_quit(void)
         if (A.docs[i] && A.docs[i]->modified && !save_doc(A.docs[i]))
             return false;
     return true;
+}
+
+static bool confirm_quit(void)
+{
+    return confirm_unsaved("Save before closing?");
 }
 
 /* ---- keyboard --------------------------------------------------------------------------- */
@@ -2807,7 +2834,7 @@ static void toggle_explorer_focus(void)
 /* ---- dialogs: command palette, quick open, prompts ------------------------------------ */
 
 enum { DLG_NONE, DLG_PALETTE, DLG_QUICKOPEN, DLG_GOTO, DLG_SAVEAS, DLG_NEWFILE, DLG_NEWFOLDER, DLG_RENAME,
-       DLG_BUILDCMD, DLG_RUNCMD };
+       DLG_BUILDCMD, DLG_RUNCMD, DLG_RECENT, DLG_FOLDER };
 
 #define DLG_ROWS      14
 #define DLG_TEXT      1024
@@ -2936,6 +2963,34 @@ static void collect_files(const char *dir, const char *rel, int depth)
     plat_free_dir(e, n);
 }
 
+/* Quick open's order before anything is typed: recently opened files first. */
+static int recent_rank_rel(const char *rel)
+{
+    for (int i = 0; i < R.nfiles; i++) {
+        const char *r = rel_to_root(R.files[i]);
+        if (r != R.files[i] && strcmp(r, rel) == 0)
+            return i;
+    }
+    return RECENT_MAX;
+}
+
+/* The list of Open Recent File / Open Folder: full paths that still exist. */
+static void collect_recent(bool folders)
+{
+    char **list = folders ? R.dirs : R.files;
+    int n = folders ? R.ndirs : R.nfiles;
+    D.files = calloc((size_t)(n ? n : 1), sizeof *D.files);
+    if (!D.files)
+        return;
+    D.files_cap = n;
+    for (int i = 0; i < n; i++) {
+        if (folders ? (strcmp(list[i], A.root) == 0 || !plat_is_dir(list[i])) : !plat_path_exists(list[i]))
+            continue;
+        if ((D.files[D.nfiles] = dup_str(list[i])) != NULL)
+            D.nfiles++;
+    }
+}
+
 /* Fuzzy match: the query's letters in order, case-insensitive; spaces ignored.
  * Lower is better, -1 = no match. Matches at word starts and close together win. */
 static int fuzzy_score(const char *s, const char *q)
@@ -3005,8 +3060,10 @@ static void dlg_filter(void)
                     sc += 100;
             }
         }
+        if (sc >= 0 && D.len == 0)
+            sc = D.kind == DLG_QUICKOPEN ? recent_rank_rel(D.files[i]) : 0; /* recent files first */
         if (sc >= 0)
-            r[n++] = (Ranked){ i, D.len ? sc : 0 };
+            r[n++] = (Ranked){ i, sc };
     }
     qsort(r, (size_t)n, sizeof *r, cmp_ranked);
     for (int i = 0; i < n; i++)
@@ -3019,7 +3076,7 @@ static void dlg_filter(void)
 
 static bool dlg_has_list(void)
 {
-    return D.kind == DLG_PALETTE || D.kind == DLG_QUICKOPEN;
+    return D.kind == DLG_PALETTE || D.kind == DLG_QUICKOPEN || D.kind == DLG_RECENT || D.kind == DLG_FOLDER;
 }
 
 static void dlg_open(int kind, const char *title, const char *text, const char *hint)
@@ -3033,6 +3090,8 @@ static void dlg_open(int kind, const char *title, const char *text, const char *
     snprintf(D.hint, sizeof D.hint, "%s", hint ? hint : "");
     if (kind == DLG_QUICKOPEN)
         collect_files(A.root, NULL, 0);
+    else if (kind == DLG_RECENT || kind == DLG_FOLDER)
+        collect_recent(kind == DLG_FOLDER);
     if (dlg_has_list())
         dlg_filter();
 }
@@ -3106,6 +3165,483 @@ static void docs_renamed(const char *from, const char *to)
     }
 }
 
+/* ---- crash recovery: unsaved changes are copied to swap files ------------------------ *
+ *
+ * A couple of seconds after you stop typing, every file with unsaved changes is
+ * copied to <config dir>/swap/<pid>-<hash>.swp. Saving, closing or quitting
+ * normally removes the copy. Copies left by a cedit that is no longer running
+ * (a crash, a power cut) are offered back at the next start. */
+
+#define SWAP_DELAY_MS     2000        /* after the last change */
+#define SWAP_MAX_DELAY_MS 10000       /* at the latest, while typing nonstop */
+#define SWAP_MAX_SIZE     (64u << 20) /* bigger files are not copied */
+#define SWAP_MAGIC        "cedit swap 1\n"
+
+static struct {
+    unsigned ver[MAX_DOCS];     /* bumped by every change */
+    unsigned written[MAX_DOCS]; /* the version in the swap file */
+    bool has[MAX_DOCS];         /* a swap file exists */
+    uint64_t due, first;        /* when to write; when the oldest unwritten change happened */
+} SW;
+
+static void swap_changed(Doc *d)
+{
+    for (int i = 0; i < MAX_DOCS; i++)
+        if (A.docs[i] == d) {
+            SW.ver[i]++;
+            break;
+        }
+    uint64_t now = plat_ticks_ms();
+    if (!SW.due)
+        SW.first = now;
+    SW.due = now + SWAP_DELAY_MS;
+    if (SW.due > SW.first + SWAP_MAX_DELAY_MS)
+        SW.due = SW.first + SWAP_MAX_DELAY_MS;
+}
+
+static char *swap_dir(void)
+{
+    char *dir = plat_config_dir();
+    char *p = dir ? path_join(dir, "swap") : NULL;
+    free(dir);
+    return p;
+}
+
+static char *swap_path(int i)
+{
+    uint64_t h = 1469598103934665603ull; /* FNV-1a of the file's path */
+    for (const char *p = A.docs[i]->path; *p; p++)
+        h = (h ^ (unsigned char)*p) * 1099511628211ull;
+    char name[64];
+    snprintf(name, sizeof name, "%ld-%016llx.swp", proc_self_pid(), (unsigned long long)h);
+    char *dir = swap_dir(), *p = dir ? path_join(dir, name) : NULL;
+    free(dir);
+    return p;
+}
+
+/* Removes doc i's swap file (it was saved, closed, or its changes undone). */
+static void swap_forget(int i)
+{
+    if (i < 0 || i >= MAX_DOCS)
+        return;
+    if (SW.has[i] && A.docs[i]) {
+        char *p = swap_path(i);
+        if (p)
+            plat_remove(p);
+        free(p);
+    }
+    SW.has[i] = false;
+    SW.ver[i] = SW.written[i] = 0;
+}
+
+static void swap_write(int i)
+{
+    Doc *d = A.docs[i];
+    size_t len = buf_len(&d->buf);
+    if (len > SWAP_MAX_SIZE)
+        return;
+    char *dir = swap_dir(), *path = swap_path(i), *text = doc_text(d, 0, len);
+    size_t hl = strlen(SWAP_MAGIC) + strlen(d->path) + 1;
+    char *data = text ? malloc(hl + len) : NULL, err[256];
+    if (dir && path && data) {
+        if (!plat_is_dir(dir))
+            plat_make_dir(dir);
+        sprintf(data, "%s%s\n", SWAP_MAGIC, d->path);
+        memcpy(data + hl, text, len);
+        if (plat_write_file_atomic(path, data, hl + len, err, sizeof err)) {
+            SW.has[i] = true;
+            SW.written[i] = SW.ver[i];
+        }
+    }
+    free(data);
+    free(text);
+    free(path);
+    free(dir);
+}
+
+/* From app_poll: writes the swap files that are due. */
+static void swap_tick(void)
+{
+    if (!SW.due || plat_ticks_ms() < SW.due)
+        return;
+    SW.due = 0;
+    for (int i = 0; i < MAX_DOCS; i++) {
+        if (!A.docs[i])
+            continue;
+        if (!A.docs[i]->modified)
+            swap_forget(i); /* saved, or undone back to the saved text */
+        else if (SW.ver[i] != SW.written[i] || !SW.has[i])
+            swap_write(i);
+    }
+}
+
+/* At startup: swap files of a cedit that isn't running any more. */
+static void swap_recover(void)
+{
+    char *dir = swap_dir();
+    DirEntry *e = NULL;
+    int n = dir ? plat_list_dir(dir, &e) : -1;
+    if (n <= 0) {
+        free(dir);
+        return;
+    }
+    char **found = calloc((size_t)n, sizeof *found);
+    int nf = 0;
+    char names[1024] = "";
+    for (int i = 0; i < n && found; i++) {
+        long pid = atol(e[i].name);
+        size_t nl = strlen(e[i].name);
+        if (e[i].is_dir || nl < 4 || strcmp(e[i].name + nl - 4, ".swp") != 0 || pid == proc_self_pid() ||
+            proc_pid_alive(pid))
+            continue; /* not a swap file, or another cedit is still using it */
+        char *p = path_join(dir, e[i].name), *text = NULL;
+        size_t len;
+        if (p && plat_read_file(p, &text, &len) == FILE_OK && strncmp(text, SWAP_MAGIC, strlen(SWAP_MAGIC)) == 0) {
+            const char *file = text + strlen(SWAP_MAGIC), *eol = strchr(file, '\n');
+            if (eol && strlen(names) + (size_t)(eol - file) + 8 < sizeof names) {
+                char shown[1024];
+                snprintf(shown, sizeof shown, "%.*s", (int)(eol - file), file);
+                strcat(names, "\n    ");
+                strcat(names, rel_to_root(shown));
+            }
+            found[nf++] = p;
+            p = NULL;
+        }
+        free(text);
+        free(p);
+    }
+    plat_free_dir(e, n);
+    free(dir);
+    if (nf == 0) {
+        free(found);
+        return;
+    }
+
+    char msg[1300];
+    snprintf(msg, sizeof msg,
+             "cedit was closed without saving. Your unsaved changes to %d file%s were kept:\n%s\n\n"
+             "Recover them? (They open unsaved; Undo shows the file as it is on disk.)",
+             nf, nf == 1 ? "" : "s", names);
+    const char *b[] = { "Recover", "Discard", "Later" };
+    int r = ask("Recover unsaved changes", msg, b, 3);
+    for (int k = 0; k < nf; k++) {
+        if (r == 0) {
+            char *text = NULL;
+            size_t len;
+            if (plat_read_file(found[k], &text, &len) == FILE_OK) {
+                char *file = text + strlen(SWAP_MAGIC), *eol = strchr(file, '\n');
+                if (eol) {
+                    *eol = '\0';
+                    const char *body = eol + 1;
+                    size_t blen = len - (size_t)(body - text);
+                    int doc = open_doc(file);
+                    if (doc >= 0) {
+                        int pane = clampi(A.last_pane, 0, pane_count() - 1);
+                        open_in_pane(pane, doc);
+                        Doc *d = A.docs[doc];
+                        doc_begin(d, EDIT_OTHER, NULL, 0, plat_ticks_ms());
+                        doc_replace(d, 0, buf_len(&d->buf), body, blen);
+                        doc_end(d, NULL, 0);
+                        Pane *p = &A.panes[pane];
+                        set_single(&p->tabs[p->active], 0, 0);
+                    }
+                }
+            }
+            free(text);
+        }
+        if (r != 2)
+            plat_remove(found[k]);
+        free(found[k]);
+    }
+    free(found);
+}
+
+/* ---- recent files and folders, sessions, opening another folder ---------------------- */
+
+static void recent_push(char **list, int *n, const char *path)
+{
+    int at = -1;
+    for (int i = 0; i < *n && at < 0; i++)
+        if (strcmp(list[i], path) == 0)
+            at = i;
+    char *p;
+    if (at >= 0) {
+        p = list[at];
+        memmove(list + 1, list, (size_t)at * sizeof *list);
+    } else {
+        p = dup_str(path);
+        if (!p)
+            return;
+        if (*n == RECENT_MAX)
+            free(list[--*n]);
+        memmove(list + 1, list, (size_t)*n * sizeof *list);
+        (*n)++;
+    }
+    list[0] = p;
+}
+
+static void recent_file_opened(const char *path)
+{
+    if (!is_settings_file(path))
+        recent_push(R.files, &R.nfiles, path);
+}
+
+static char *config_path(const char *name)
+{
+    char *dir = plat_config_dir();
+    char *p = dir ? path_join(dir, name) : NULL;
+    free(dir);
+    return p;
+}
+
+static void recent_load(const char *name, char **list, int *n)
+{
+    char *path = config_path(name), *text = NULL;
+    size_t len;
+    if (path && plat_read_file(path, &text, &len) == FILE_OK)
+        for (char *line = strtok(text, "\r\n"); line && *n < RECENT_MAX; line = strtok(NULL, "\r\n"))
+            if (*line && (list[*n] = dup_str(line)) != NULL)
+                (*n)++;
+    free(text);
+    free(path);
+}
+
+static void recent_save(const char *name, char **list, int n)
+{
+    size_t len = 0;
+    for (int i = 0; i < n; i++)
+        len += strlen(list[i]) + 1;
+    char *text = malloc(len + 1), *path = config_path(name), err[256];
+    if (text && path) {
+        size_t at = 0;
+        for (int i = 0; i < n; i++) {
+            size_t l = strlen(list[i]);
+            memcpy(text + at, list[i], l);
+            text[at + l] = '\n';
+            at += l + 1;
+        }
+        plat_write_file_atomic(path, text, at, err, sizeof err);
+    }
+    free(text);
+    free(path);
+}
+
+static void recent_free(void)
+{
+    for (int i = 0; i < R.nfiles; i++)
+        free(R.files[i]);
+    for (int i = 0; i < R.ndirs; i++)
+        free(R.dirs[i]);
+    memset(&R, 0, sizeof R);
+}
+
+/* The session of the explorer folder: the tabs of both panes (with the cursor
+ * and scroll position), the split, the focused pane. Kept in projects.ini. */
+static void session_save(void)
+{
+    for (int p = 0; p < MAX_PANES; p++) {
+        Pane *pn = &A.panes[p];
+        size_t cap = 32, len = 0;
+        char *v = NULL;
+        int saved = 0, active = 0;
+        for (int i = 0; p < pane_count() && i < pn->ntabs; i++) {
+            Tab *t = &pn->tabs[i];
+            Doc *d = tab_doc(t);
+            if (d->is_new && !d->modified)
+                continue; /* never saved: nothing to reopen */
+            cap += strlen(d->path) + 48;
+            char *nv = realloc(v, cap);
+            if (!nv)
+                break;
+            v = nv;
+            if (i == pn->active)
+                active = saved;
+            len += (size_t)sprintf(v + len, "\t%zu\t%zu\t%s", primary(t)->head, t->top, d->path);
+            saved++;
+        }
+        char *value = NULL;
+        if (saved) {
+            value = malloc(len + 16);
+            if (value)
+                sprintf(value, "%d%s", active, v);
+        }
+        settings_project_set(A.root, p ? "pane1" : "pane0", value);
+        free(value);
+        free(v);
+    }
+    char num[32];
+    snprintf(num, sizeof num, "%d", A.split);
+    settings_project_set(A.root, "split", A.split ? num : NULL);
+    snprintf(num, sizeof num, "%.3f", (double)A.split_frac);
+    settings_project_set(A.root, "split_frac", A.split ? num : NULL);
+    snprintf(num, sizeof num, "%d", A.focus > 0 ? A.focus : 0);
+    settings_project_set(A.root, "focus", A.focus > 0 ? num : NULL);
+}
+
+static void session_restore(void)
+{
+    for (int p = 0; p < MAX_PANES; p++) {
+        char *v = settings_project_get(A.root, p ? "pane1" : "pane0");
+        if (!v)
+            continue;
+        char *s = v, *end;
+        long active = strtol(s, &end, 10);
+        Pane *pn = &A.panes[p];
+        int want = -1;
+        for (int k = 0; *end == '\t'; k++) {
+            size_t pos = (size_t)strtoull(end + 1, &end, 10);
+            if (*end != '\t')
+                break;
+            size_t top = (size_t)strtoull(end + 1, &end, 10);
+            if (*end != '\t')
+                break;
+            char *path = end + 1;
+            end = strchr(path, '\t');
+            char save = end ? *end : '\0';
+            if (end)
+                *end = '\0';
+            if (plat_path_exists(path) && !plat_is_dir(path)) {
+                int doc = open_doc(path);
+                int before = pn->ntabs;
+                if (doc >= 0)
+                    open_in_pane(p, doc);
+                if (pn->ntabs > before) {
+                    Tab *t = &pn->tabs[pn->ntabs - 1];
+                    Doc *d = tab_doc(t);
+                    size_t len = buf_len(&d->buf), nl = buf_line_count(&d->buf);
+                    pos = pos > len ? len : pos;
+                    set_single(t, pos, pos);
+                    t->top = top < nl ? top : nl - 1;
+                    if (k == active)
+                        want = pn->ntabs - 1;
+                }
+            }
+            if (!end)
+                break;
+            *end = save;
+        }
+        pn->active = want >= 0 ? want : 0;
+        free(v);
+    }
+    char *split = settings_project_get(A.root, "split");
+    char *frac = settings_project_get(A.root, "split_frac");
+    char *focus = settings_project_get(A.root, "focus");
+    if (split && A.panes[1].ntabs > 0) {
+        A.split = clampi(atoi(split), SPLIT_NONE, SPLIT_STACK);
+        if (frac) {
+            float f = (float)atof(frac);
+            A.split_frac = f > 0.1f && f < 0.9f ? f : 0.5f;
+        }
+    }
+    if (A.split == SPLIT_NONE) /* no second pane after all */
+        for (int i = 0; i < A.panes[1].ntabs; i++)
+            free(A.panes[1].tabs[i].curs);
+    if (A.split == SPLIT_NONE)
+        A.panes[1].ntabs = 0;
+    focus_pane(focus ? clampi(atoi(focus), 0, pane_count() - 1) : 0);
+    free(split);
+    free(frac);
+    free(focus);
+}
+
+void app_start(bool restore)
+{
+    if (restore && A.restore_session)
+        session_restore();
+    swap_recover();
+}
+
+void app_save_session(void)
+{
+    if (A.restore_session)
+        session_save();
+    recent_save("recent_files.txt", R.files, R.nfiles);
+    recent_save("recent_folders.txt", R.dirs, R.ndirs);
+}
+
+/* The explorer folder: absolute, no trailing separator (but "/" and "C:/" stay). */
+static char *normalize_root(const char *root)
+{
+    char *r = plat_full_path(root); /* "." shows as the folder's real name */
+    if (!r)
+        r = dup_str(root);
+    if (!r)
+        return NULL;
+    size_t rl = strlen(r);
+    while (rl > 1 && (r[rl - 1] == '/' || r[rl - 1] == '\\') && !(rl == 3 && r[1] == ':'))
+        r[--rl] = '\0';
+    return r;
+}
+
+static void set_title(void)
+{
+    char title[256];
+    snprintf(title, sizeof title, "cedit - %s", explorer_row(0).name);
+    plat_set_title(title);
+}
+
+static bool confirm_unsaved(const char *question);
+
+/* File > Open Folder: closes everything (asking about unsaved files), shows
+ * the other folder and reopens what was open there last time. */
+static void open_folder(const char *path)
+{
+    char *root = normalize_root(path);
+    if (!root)
+        return;
+    if (!plat_is_dir(root)) {
+        char msg[1200];
+        snprintf(msg, sizeof msg, "%s is not a folder.", root);
+        error_box("Open Folder", msg);
+        free(root);
+        return;
+    }
+    if (strcmp(root, A.root) == 0 || !confirm_unsaved("Save them before opening another folder?")) {
+        free(root);
+        return;
+    }
+    if (A.restore_session)
+        session_save();
+
+    proc_free(O.proc);
+    O.proc = NULL;
+    out_clear();
+    O.open = O.focused = false;
+    free(O.build_cmd);
+    free(O.run_cmd);
+    O.build_cmd = settings_project_get(root, "build");
+    O.run_cmd = settings_project_get(root, "run");
+
+    dlg_close();
+    ac_close();
+    A.find.open = false;
+    for (int p = 0; p < MAX_PANES; p++) {
+        for (int i = 0; i < A.panes[p].ntabs; i++)
+            free(A.panes[p].tabs[i].curs);
+        A.panes[p].ntabs = A.panes[p].active = 0;
+    }
+    for (int i = 0; i < MAX_DOCS; i++) {
+        swap_forget(i);
+        doc_close(A.docs[i]);
+        A.docs[i] = NULL;
+    }
+    A.split = SPLIT_NONE;
+    A.split_frac = 0.5f;
+
+    explorer_free();
+    free(A.root);
+    A.root = root;
+    if (!explorer_init(A.root)) {
+        error_box("Open Folder", "Could not read the folder.");
+    }
+    A.side_sel = A.side_top = 0;
+    recent_push(R.dirs, &R.ndirs, A.root);
+    set_title();
+    if (A.restore_session)
+        session_restore();
+    focus_pane(0);
+}
+
 static void dlg_accept(void)
 {
     char msg[1400];
@@ -3125,6 +3661,39 @@ static void dlg_accept(void)
         dlg_close();
         if (path)
             open_path_in_pane(path);
+        free(path);
+        return;
+    }
+    if (kind == DLG_RECENT) {
+        char *path = D.nshown ? dup_str(D.files[D.shown[D.sel]]) : NULL;
+        dlg_close();
+        if (path)
+            open_path_in_pane(path);
+        free(path);
+        return;
+    }
+    if (kind == DLG_FOLDER) { /* a typed folder (full, or next to the current one), else the pick */
+        char *typed = NULL;
+        if (D.len > 0) {
+            char *parent = path_dir(A.root);
+            typed = path_is_absolute(D.text) ? dup_str(D.text) : parent ? path_join(parent, D.text) : NULL;
+            free(parent);
+            if (typed && !plat_is_dir(typed)) {
+                free(typed);
+                typed = NULL;
+            }
+        }
+        char *path = typed ? typed : D.nshown ? dup_str(D.files[D.shown[D.sel]]) : NULL;
+        if (!path && D.len > 0) {
+            char nomsg[DLG_TEXT + 64];
+            snprintf(nomsg, sizeof nomsg, "There is no folder %s.", D.text);
+            dlg_close();
+            error_box("Open Folder", nomsg);
+            return;
+        }
+        dlg_close();
+        if (path)
+            open_folder(path);
         free(path);
         return;
     }
@@ -3355,7 +3924,7 @@ static void draw_dialog(Screen *s)
         int ncmd;
         const Command *cmd = commands(&ncmd);
         if (D.nshown == 0)
-            screen_text(s, x + 3, y + 2, w - 6, D.kind == DLG_QUICKOPEN && D.nfiles == 0 ? "No files" : "No matches",
+            screen_text(s, x + 3, y + 2, w - 6, D.nfiles == 0 ? (D.kind == DLG_FOLDER ? "Type the path of a folder" : D.kind == DLG_RECENT ? "No recent files" : "No files") : "No matches",
                         t->dialog_fg, t->dialog_bg, 0);
         for (int r = 0; r < rows && D.top + r < D.nshown; r++) {
             int i = D.shown[D.top + r];
@@ -3377,7 +3946,19 @@ static void draw_dialog(Screen *s)
                 if (base > f && used + 2 < w - 6) {
                     char dir[DLG_TEXT];
                     snprintf(dir, sizeof dir, "%.*s", (int)(base - f - 1), f);
-                    screen_text(s, x + 3 + used + 2, ry, w - 6 - used - 2, dir, fg, bg, 0);
+                    int room = w - 6 - used - 2;
+                    const char *tail = dir, *dend = dir + strlen(dir);
+                    int dw = text_width(dir);
+                    if (dw > room && room > 4) { /* keep the end: "...scratch/proj2" */
+                        while (dw > room - 3) {
+                            utf8_next(&tail, dend);
+                            dw--;
+                        }
+                        char cut[DLG_TEXT + 4];
+                        snprintf(cut, sizeof cut, "...%s", tail);
+                        screen_text(s, x + 3 + used + 2, ry, room, cut, fg, bg, 0);
+                    } else
+                        screen_text(s, x + 3 + used + 2, ry, w - 6 - used - 2, dir, fg, bg, 0);
                 }
             }
         }
@@ -3404,9 +3985,11 @@ static void draw_msgbox(Screen *s)
     while (p <= end && nl < MAXL) {
         const char *q = p, *brk = NULL;
         int w = 0;
+        bool text = false; /* no break inside the indentation */
         while (q < end && *q != '\n' && w < maxw) {
-            if (*q == ' ')
+            if (*q == ' ' && text)
                 brk = q;
+            text |= *q != ' ';
             utf8_next(&q, end);
             w++;
         }
@@ -3797,6 +4380,7 @@ static void out_finish(int code)
 
 bool app_poll(void)
 {
+    swap_tick();
     if (!O.proc)
         return false;
     char buf[8192];
@@ -4021,6 +4605,16 @@ static void cmd_set_run_command(void)
 static void cmd_quick_open(void)
 {
     dlg_open(DLG_QUICKOPEN, "Open File", NULL, NULL);
+}
+
+static void cmd_open_recent(void)
+{
+    dlg_open(DLG_RECENT, "Recent Files", NULL, NULL);
+}
+
+static void cmd_open_folder(void)
+{
+    dlg_open(DLG_FOLDER, "Open Folder", NULL, "Pick a recent folder, or type a path (full, or next to this folder)");
 }
 
 static void cmd_palette(void)
@@ -4271,6 +4865,8 @@ static const Command *commands(int *n)
 {
     static const Command list[] = {
         { "File: Open File...",              "Ctrl+P",         cmd_quick_open },
+        { "File: Open Recent File...",       "Ctrl+R",         cmd_open_recent },
+        { "File: Open Folder...",            "Ctrl+Shift+O",   cmd_open_folder },
         { "File: New File...",               "Ctrl+N",         cmd_new_file },
         { "File: New Folder...",             "Ctrl+Shift+N",   cmd_new_folder },
         { "File: Save",                      "Ctrl+S",         cmd_save },
@@ -4409,7 +5005,13 @@ static bool handle_global_key(int key, unsigned mods)
             cmd_quick_open();
         return true;
     case 'o':
-        cmd_quick_open();
+        if (shift)
+            cmd_open_folder();
+        else
+            cmd_quick_open();
+        return true;
+    case 'r':
+        cmd_open_recent();
         return true;
     case 'n':
         if (shift)
@@ -4963,15 +5565,18 @@ static void handle_wheel(const Event *ev)
 
 int app_timeout_ms(void)
 {
-    if (O.proc) { /* a build is running: collect its output often */
-        uint64_t since = plat_ticks_ms() - A.blink_epoch;
-        int blink = (int)(BLINK_MS - since % BLINK_MS);
-        return blink < 30 ? blink : 30;
+    int t = -1; /* -1: sleep until the next event */
+    uint64_t now = plat_ticks_ms();
+    if (A.blink && A.win_focused && focused_tab()) /* the next cursor blink */
+        t = (int)(BLINK_MS - (now - A.blink_epoch) % BLINK_MS);
+    if (O.proc && (t < 0 || t > 30)) /* a build is running: collect its output often */
+        t = 30;
+    if (SW.due) { /* swap files to write */
+        int left = SW.due > now ? (int)(SW.due - now) : 0;
+        if (t < 0 || left < t)
+            t = left;
     }
-    if (!A.blink || !A.win_focused || !focused_tab())
-        return -1; /* no blinking cursor visible: sleep until an event */
-    uint64_t since = plat_ticks_ms() - A.blink_epoch;
-    return (int)(BLINK_MS - since % BLINK_MS);
+    return t;
 }
 
 bool app_handle(const Event *ev)

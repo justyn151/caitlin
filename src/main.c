@@ -94,6 +94,7 @@ int main(int argc, char **argv)
     render_cell_size(&cw, &ch);
     plat_set_redraw_callback(redraw);
     app_set_redraw(redraw);
+    app_start(nfiles == 0);
     if (settings.has_window)
         plat_show_window_at(&settings.window, START_COLS * cw, START_ROWS * ch);
     else
@@ -108,7 +109,11 @@ int main(int argc, char **argv)
      *                      {wait} waits for a build or program to finish
      *   CEDIT_KEYS="tl\"   press Ctrl+<key> for each char (l = Ctrl+Shift+L)
      *   CEDIT_SCREENSHOT=out.png   save the first frame and quit (settings untouched)
-     *   CEDIT_DUMP=1       with CEDIT_SCREENSHOT: also print the grid as text */
+     *   CEDIT_DUMP=1       with CEDIT_SCREENSHOT: also print the grid as text
+     *   CEDIT_SAVE_SESSION=1  with CEDIT_SCREENSHOT: save the session like a normal exit
+     *   CEDIT_CRASH=1      with CEDIT_SCREENSHOT: exit without any cleanup; {sleep} in CEDIT_TYPE waits 2.5 s
+     *   CEDIT_ANSWERS="0,1"  answer message boxes; CEDIT_ASK_SHOT=out.png pictures the first
+     *   CEDIT_CONFIG_DIR=dir  settings folder (any build) */
     static const struct { const char *name; int key; } names[] = {
         {"left", KEY_LEFT}, {"right", KEY_RIGHT}, {"up", KEY_UP}, {"down", KEY_DOWN},
         {"home", KEY_HOME}, {"end", KEY_END}, {"pgup", KEY_PAGE_UP}, {"pgdn", KEY_PAGE_DOWN},
@@ -139,6 +144,13 @@ int main(int argc, char **argv)
                 tev.text = one;
                 k = close;
                 app_handle(&tev);
+                continue;
+            }
+            if (close - n == 5 && strncmp(n, "sleep", 5) == 0) { /* {sleep}: 2.5 s, timers run */
+                uint64_t until = plat_ticks_ms() + 2500;
+                while (plat_ticks_ms() < until)
+                    app_poll();
+                k = close;
                 continue;
             }
             if (close - n == 4 && strncmp(n, "wait", 4) == 0) { /* {wait}: until the build ends */
@@ -184,6 +196,10 @@ int main(int argc, char **argv)
                 putchar('\n');
             }
         }
+        if (getenv("CEDIT_SAVE_SESSION"))
+            app_save_session();
+        if (getenv("CEDIT_CRASH")) /* leave like a crash would: no cleanup */
+            _Exit(3);
         shutdown_all();
         return 0;
     }
@@ -216,6 +232,7 @@ int main(int argc, char **argv)
             redraw();
     }
 
+    app_save_session();
     save_settings();
     shutdown_all();
     return 0;
