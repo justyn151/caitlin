@@ -93,6 +93,7 @@ int main(int argc, char **argv)
     int cw, ch;
     render_cell_size(&cw, &ch);
     plat_set_redraw_callback(redraw);
+    app_set_redraw(redraw);
     if (settings.has_window)
         plat_show_window_at(&settings.window, START_COLS * cw, START_ROWS * ch);
     else

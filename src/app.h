@@ -27,6 +27,10 @@ uint32_t app_clear_color(void);
  * (cursor blink), or -1 to sleep until the next event. */
 int app_timeout_ms(void);
 
+/* The function that lays out and draws a frame (main.c's redraw), for
+ * message boxes that wait for an answer. */
+void app_set_redraw(void (*fn)(void));
+
 /* Collects output of a running build or program. Returns true if the screen
  * changed. Call it whenever the event loop wakes up. */
 bool app_poll(void);

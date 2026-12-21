@@ -202,10 +202,126 @@ static int text_width(const char *s)
     return n;
 }
 
+/* ---- message boxes: questions and errors, Turbo-style --------------------------------- */
+
+#define MB_MAX_BUTTONS 4
+
+static struct {
+    bool open;
+    const char *title;
+    char msg[2048];
+    const char *const *buttons;
+    int n, sel;
+    int bx[MB_MAX_BUTTONS], bw[MB_MAX_BUTTONS], by; /* where the buttons are, for clicks */
+    bool eat_text;      /* a letter answered the box: don't type it into the editor too */
+} MB;
+
+static void (*g_redraw)(void);
+
+void app_set_redraw(void (*fn)(void))
+{
+    g_redraw = fn;
+}
+
+static void pixel_to_cell(int px, int py, int *cx, int *cy);
+
+/* Asks the user and waits for the answer: returns the index of the chosen
+ * button. Enter picks the highlighted one (the first, at the start), Esc or
+ * closing the window the last one, a letter the button starting with it. */
+static int ask(const char *title, const char *msg, const char *const *buttons, int n)
+{
+#ifdef CEDIT_DEBUG
+    /* test hook: CEDIT_ANSWERS="0,2" answers the boxes in order;
+     * CEDIT_ASK_SHOT=out.png saves a picture of the first one */
+    const char *answers = getenv("CEDIT_ANSWERS");
+    if (answers) {
+        static int asked;
+        const char *p = answers;
+        for (int i = 0; i < asked && p; i++) {
+            p = strchr(p, ',');
+            p = p ? p + 1 : NULL;
+        }
+        const char *shot = getenv("CEDIT_ASK_SHOT");
+        if (shot && asked == 0 && g_redraw) {
+            MB.open = true;
+            MB.title = title;
+            snprintf(MB.msg, sizeof MB.msg, "%s", msg);
+            MB.buttons = buttons;
+            MB.n = n;
+            MB.sel = 0;
+            render_capture_next_frame(shot);
+            g_redraw();
+            MB.open = false;
+        }
+        asked++;
+        printf("ask: %s\n", title);
+        return p ? clampi(atoi(p), 0, n - 1) : n - 1;
+    }
+#endif
+    if (!g_redraw || n < 1 || n > MB_MAX_BUTTONS)
+        return plat_message_box(title, msg, buttons, n);
+
+    MB.open = true;
+    MB.title = title;
+    snprintf(MB.msg, sizeof MB.msg, "%s", msg);
+    MB.buttons = buttons;
+    MB.n = n;
+    MB.sel = 0;
+    int result = -1;
+    while (result < 0) {
+        g_redraw();
+        Event ev;
+        if (!plat_wait_event(&ev, app_timeout_ms())) {
+            app_poll(); /* a build keeps running behind the box */
+            continue;
+        }
+        switch (ev.type) {
+        case EV_QUIT:
+            result = n - 1;
+            break;
+        case EV_FOCUS:
+            A.win_focused = ev.focused;
+            break;
+        case EV_KEY:
+            if (ev.key == KEY_ESCAPE)
+                result = n - 1;
+            else if (ev.key == KEY_ENTER || ev.key == ' ') {
+                result = MB.sel;
+                MB.eat_text = ev.key == ' ';
+            } else if (ev.key == KEY_LEFT || ev.key == KEY_UP || (ev.key == KEY_TAB && (ev.mods & MOD_SHIFT)))
+                MB.sel = (MB.sel + n - 1) % n;
+            else if (ev.key == KEY_RIGHT || ev.key == KEY_DOWN || ev.key == KEY_TAB)
+                MB.sel = (MB.sel + 1) % n;
+            else if (ev.key < 128 && isalpha(ev.key) && !(ev.mods & (MOD_CTRL | MOD_ALT)))
+                for (int i = 0; i < n; i++)
+                    if (tolower((unsigned char)buttons[i][0]) == ev.key) {
+                        result = i;
+                        MB.eat_text = true;
+                        break;
+                    }
+            break;
+        case EV_MOUSE_DOWN: {
+            int cx, cy;
+            pixel_to_cell(ev.x, ev.y, &cx, &cy);
+            if (ev.button == MOUSE_LEFT && cy == MB.by)
+                for (int i = 0; i < n; i++)
+                    if (cx >= MB.bx[i] && cx < MB.bx[i] + MB.bw[i])
+                        result = i;
+            break;
+        }
+        default:
+            break;
+        }
+    }
+    MB.open = false;
+    A.blink_epoch = plat_ticks_ms();
+    return result;
+}
+
 static void error_box(const char *title, const char *msg)
 {
     const char *ok[] = { "OK" };
-    plat_message_box(title, msg, ok, 1);
+    ask(title, msg, ok, 1);
 }
 
 static Pane *focused_pane(void)
@@ -766,7 +882,7 @@ static bool close_tab(int pane, int idx)
         char msg[600];
         snprintf(msg, sizeof msg, "Save changes to %s?", d->name);
         const char *buttons[] = { "Save", "Don't Save", "Cancel" };
-        int r = plat_message_box("Unsaved changes", msg, buttons, 3);
+        int r = ask("Unsaved changes", msg, buttons, 3);
         if (r == 0) {
             if (!save_doc(d))
                 return false;
@@ -2446,6 +2562,7 @@ static void draw_pane(Screen *s, int pi, bool focused)
 }
 
 static void draw_dialog(Screen *s);
+static void draw_msgbox(Screen *s);
 
 void app_draw(Screen *s)
 {
@@ -2499,6 +2616,7 @@ void app_draw(Screen *s)
     if (O.rect.h > 0)
         draw_output(s);
     draw_dialog(s);
+    draw_msgbox(s);
 }
 
 /* ---- workbench commands ------------------------------------------------------------------ */
@@ -2612,7 +2730,7 @@ static bool confirm_quit(void)
     snprintf(msg, sizeof msg, "%d file%s with unsaved changes:\n%s\n\nSave before closing?",
              count, count == 1 ? " has" : "s have", names);
     const char *buttons[] = { "Save All", "Don't Save", "Cancel" };
-    int r = plat_message_box("Unsaved changes", msg, buttons, 3);
+    int r = ask("Unsaved changes", msg, buttons, 3);
     if (r == 1)
         return true;
     if (r != 0)
@@ -3013,7 +3131,7 @@ static void dlg_accept(void)
         if (strcmp(path, d->path) != 0 && plat_path_exists(path)) {
             snprintf(msg, sizeof msg, "%s already exists.\n\nReplace it?", path);
             const char *b[] = { "Replace", "Cancel" };
-            if (plat_message_box("Save As", msg, b, 2) != 0)
+            if (ask("Save As", msg, b, 2) != 0)
                 break;
         }
         char *old = dup_str(d->path);
@@ -3219,6 +3337,88 @@ static void draw_dialog(Screen *s)
     }
     if (D.hint[0])
         screen_text(s, x + 2, y + h - 2, w - 4, D.hint, t->dialog_fg, t->dialog_bg, 0);
+}
+
+/* The message box of ask(): centered, wrapped text, buttons in a row. */
+static void draw_msgbox(Screen *s)
+{
+    if (!MB.open)
+        return;
+    const Theme *t = A.theme;
+    int maxw = clampi(s->cols - 10, 10, 64);
+
+    /* wrap the message into lines (start, length in bytes) */
+    enum { MAXL = 24 };
+    const char *ls[MAXL];
+    int ll[MAXL], nl = 0, widest = 0;
+    const char *p = MB.msg, *end = p + strlen(p);
+    while (p <= end && nl < MAXL) {
+        const char *q = p, *brk = NULL;
+        int w = 0;
+        while (q < end && *q != '\n' && w < maxw) {
+            if (*q == ' ')
+                brk = q;
+            utf8_next(&q, end);
+            w++;
+        }
+        const char *stop = q;
+        if (q < end && *q != '\n' && brk && brk > p) /* break at the last space */
+            stop = brk;
+        ls[nl] = p;
+        ll[nl] = (int)(stop - p);
+        int lw = 0;
+        for (const char *r = p; r < stop; lw++)
+            utf8_next(&r, stop);
+        if (lw > widest)
+            widest = lw;
+        nl++;
+        if (stop >= end)
+            break;
+        p = (*stop == '\n' || *stop == ' ') ? stop + 1 : stop;
+    }
+
+    int bw_total = 0;
+    for (int i = 0; i < MB.n; i++) {
+        MB.bw[i] = text_width(MB.buttons[i]) + 4; /* "  Save  " */
+        bw_total += MB.bw[i] + (i ? 2 : 0);
+    }
+    int w = widest + 6;
+    if (w < bw_total + 6)
+        w = bw_total + 6;
+    if (w < text_width(MB.title) + 8)
+        w = text_width(MB.title) + 8;
+    w = clampi(w, 10, s->cols);
+    int h = nl + 6; /* border, blank, text, blank, buttons, blank, border */
+    int x = (s->cols - w) / 2, y = clampi((s->rows - h) / 3, 0, s->rows - 1);
+
+    draw_shadow(s, x, y, w, h);
+    screen_fill(s, x, y, w, h, ' ', t->dialog_fg, t->dialog_bg);
+    ui_frame(s, (Rect){ x, y, w, h }, true, t->dialog_fg, t->dialog_bg);
+    char title[96];
+    snprintf(title, sizeof title, " %s ", MB.title);
+    screen_text(s, x + (w - text_width(title)) / 2, y, w - 4, title, t->dialog_fg, t->dialog_bg, 0);
+
+    char line[256];
+    for (int i = 0; i < nl; i++) {
+        snprintf(line, sizeof line, "%.*s", ll[i], ls[i]);
+        screen_text(s, x + 3, y + 2 + i, w - 6, line, t->dialog_fg, t->dialog_bg, 0);
+    }
+
+    int bx = x + (w - bw_total) / 2;
+    MB.by = y + h - 3;
+    for (int i = 0; i < MB.n; i++) {
+        bool sel = i == MB.sel;
+        uint32_t fg = sel ? t->sel_fg : t->text, bg = sel ? t->sel_bg : t->bg;
+        screen_fill(s, bx, MB.by, MB.bw[i], 1, ' ', fg, bg);
+        screen_text(s, bx + 2, MB.by, MB.bw[i] - 4, MB.buttons[i], fg, bg, sel ? ATTR_BOLD : 0);
+        if (sel) { /* Turbo-style arrows on the default button */
+            screen_put(s, bx, MB.by, CH_RIGHT, fg, bg, 0);
+            screen_put(s, bx + MB.bw[i] - 1, MB.by, 0x25C4u /* ◄ */, fg, bg, 0);
+        }
+        MB.bx[i] = bx;
+        bx += MB.bw[i] + 2;
+    }
+    s->cursor_visible = false;
 }
 
 /* ---- output panel: build (F9), build and run (Ctrl+F9), errors (F8) --------------------- */
@@ -3836,7 +4036,7 @@ static void cmd_delete(void)
     snprintf(msg, sizeof msg, "Delete %s%s?\n\nThis can't be undone.", rel_to_root(e.path),
              e.is_dir ? " and everything in it" : "");
     const char *b[] = { "Delete", "Cancel" };
-    if (plat_message_box("Delete", msg, b, 2) != 0)
+    if (ask("Delete", msg, b, 2) != 0)
         return;
     char *path = dup_str(e.path);
     if (!path)
@@ -3907,7 +4107,7 @@ static void check_disk_changes(void)
                      "%s was changed by another program.\n\nReload it? Your unsaved changes here "
                      "would be lost (Undo brings them back).", d->name);
             const char *b[] = { "Reload", "Keep Mine" };
-            if (plat_message_box("File changed on disk", msg, b, 2) != 0) {
+            if (ask("File changed on disk", msg, b, 2) != 0) {
                 d->disk_stamp = plat_file_mtime(d->path); /* don't ask again for this change */
                 continue;
             }
@@ -3923,7 +4123,7 @@ static void cmd_reload(void)
         return;
     if (tab_doc(t)->modified) {
         const char *b[] = { "Reload", "Cancel" };
-        if (plat_message_box("Reload", "Discard your unsaved changes and reload the file?\n\n(Undo brings them back.)", b, 2) != 0)
+        if (ask("Reload", "Discard your unsaved changes and reload the file?\n\n(Undo brings them back.)", b, 2) != 0)
             return;
     }
     reload_doc(t->doc);
@@ -4715,6 +4915,7 @@ bool app_handle(const Event *ev)
     case EV_QUIT:
         return !confirm_quit();
     case EV_KEY:
+        MB.eat_text = false;
         if (ev->key == 'f' && (ev->mods & MOD_CTRL) && A.find.open) {
             A.find.focused = true; /* Ctrl+F again: back into the find field */
             A.find.fresh = true;
@@ -4751,6 +4952,10 @@ bool app_handle(const Event *ev)
         }
         break;
     case EV_TEXT:
+        if (MB.eat_text) { /* the letter that answered a message box */
+            MB.eat_text = false;
+            break;
+        }
         if (AC.eat_space && strcmp(ev->text, " ") == 0) {
             AC.eat_space = false;
             break;
