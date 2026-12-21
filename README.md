@@ -6,13 +6,13 @@ keys you already know (Ctrl+S, Ctrl+C, Ctrl+Z…), and runs on Windows, Linux an
 
 ![cedit, Classic theme, four cursors editing at once](docs/classic.png)
 
-![cedit, Phosphor theme, two panes side by side](docs/phosphor.png)
+![cedit, Dark theme, two panes side by side](docs/dark.png)
 
 ## Features
 
 - **The look**: authentic IBM EGA/VGA/XGA bitmap fonts, crisp at every size (12 size
   steps, Ctrl+Plus/Minus or Ctrl+wheel). Two themes: **Classic** (navy blue) and
-  **Phosphor** (green on black). DOS-style blinking underscore cursor.
+  **Dark** (light gray on black, soft colors). DOS-style blinking underscore cursor.
 - **No menus, no status bar**: just framed panes. Tabs sit in each pane's top border; line,
   column, file type and line endings in the bottom border.
 - **Explorer** sidebar with a folder tree, **tabs**, and **split** panes (side by side or
@@ -28,6 +28,13 @@ keys you already know (Ctrl+S, Ctrl+C, Ctrl+Z…), and runs on Windows, Linux an
 - **Word completion**: suggests words from your open files (plus C keywords and common
   library names) as you type; Tab or Enter accepts.
 - **Multiple cursors**: Ctrl+D (next occurrence), Alt+click, Ctrl+Alt+Up/Down.
+- **Build and run** with F9 / Ctrl+F9; errors are listed in a panel and F8 jumps to them.
+- **Never lose work**: crash-safe saves, and if cedit or the computer crashes, unsaved
+  changes are offered back the next time it starts.
+- **Picks up where you left off**: reopens the files and splits you had in each folder;
+  recent files (Ctrl+R) and folders (Ctrl+Shift+O).
+- **Settings file** you can edit inside cedit (F1 > *Open Settings*); it applies on save.
+- **Big files** are fine: a 50 MB, 600,000-line file opens, searches and edits without lag.
 - **Build and run**: F9 builds, Ctrl+F9 builds and runs, with the output in a panel at the
   bottom. Compiler errors are highlighted; F8 (or Enter, or a double-click) opens the file
   at the error. See [Building your code](#building-your-code).
@@ -72,7 +79,9 @@ You can also drop files onto the window.
 |---|---|
 | Ctrl+S / Ctrl+W | Save / close tab |
 | Ctrl+Shift+S | Save As |
-| Ctrl+P (or Ctrl+O) | Open a file by name |
+| Ctrl+P (or Ctrl+O) | Open a file by name (recent files first) |
+| Ctrl+R | Open a recent file |
+| Ctrl+Shift+O | Open a folder (with the files you had open there) |
 | Ctrl+Shift+P (or F1) | Command palette: every command, searchable |
 | Ctrl+N / Ctrl+Shift+N | New file / new folder |
 | Ctrl+G | Go to line |
@@ -129,11 +138,22 @@ through the system shell, so `&&` and pipes work.
 The program's output shows in the panel. It can't read keyboard input there (`scanf` gets
 end-of-file), so run interactive programs from a terminal.
 
+## Settings
+
+F1 > **Open Settings** opens `settings.ini` in the editor; saving it applies the changes
+right away. It holds the theme, font size, tab width, line numbers, autocomplete, cursor
+blink, whether to reopen the last session, and the window size. It lives in
+`%APPDATA%\cedit` on Windows, `~/.local/share/cedit` on Linux and `~/Library/Application
+Support/cedit` on macOS, next to the recent files lists and `projects.ini` (per-folder build
+commands and sessions).
+
+Unsaved changes are copied to `swap/` in that folder every couple of seconds. After a
+crash, cedit asks whether to recover them; Undo then brings back the version on disk.
+
 ## Status
 
-Working and used daily, still growing. Next up: polish (a config file, reopening the last
-session, recent files, crash recovery). See [PLAN.md](PLAN.md) for the full
-plan.
+All planned milestones are done and it is used daily. See [PLAN.md](PLAN.md) for the plan
+and what might come later.
 
 ## Third-party
 

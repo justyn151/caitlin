@@ -17,6 +17,8 @@ MODE ?= debug
 CFLAGS := -std=c11 -Wall -Wextra -Wshadow -Wno-unused-parameter -MMD -MP
 ifeq ($(MODE),release)
   CFLAGS += -O2 -DNDEBUG
+else ifeq ($(MODE),profile)
+  CFLAGS += -g -O2 -DNDEBUG -DCEDIT_DEBUG # optimized, with the test hooks (timing)
 else
   CFLAGS += -g -O0 -DCEDIT_DEBUG
 endif

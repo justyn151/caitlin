@@ -15,6 +15,10 @@ typedef struct {
     size_t gap_start, gap_end;  /* text = data[0, gap_start) + data[gap_end, cap) */
     size_t *lines;              /* lines[i] = position where line i starts; lines[0] = 0 */
     size_t nlines, lines_cap;
+    /* lines[i] for i >= shift_from still need + shift_by (mod 2^N): applying a
+     * shift lazily makes many edits close to each other cheap (indenting
+     * 100000 lines doesn't touch every later line 100000 times) */
+    size_t shift_from, shift_by;
 } Buffer;
 
 bool buf_init(Buffer *b);

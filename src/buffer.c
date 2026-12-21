@@ -117,6 +117,40 @@ static bool ensure_lines(Buffer *b, size_t n)
     return true;
 }
 
+static size_t line_at(const Buffer *b, size_t i)
+{
+    return b->lines[i] + (i >= b->shift_from ? b->shift_by : 0);
+}
+
+/* Applies the pending shift everywhere. */
+static void flush_shift(Buffer *b)
+{
+    if (b->shift_by)
+        for (size_t i = b->shift_from; i < b->nlines; i++)
+            b->lines[i] += b->shift_by;
+    b->shift_by = 0;
+    b->shift_from = 0;
+}
+
+/* Every line start after line L moves by d (d may be "negative": mod 2^N).
+ * Costs the distance from the previous shifted line, not the number of lines. */
+static void shift_after(Buffer *b, size_t L, size_t d)
+{
+    size_t s = L + 1;
+    if (b->shift_by == 0) {
+        b->shift_from = s;
+    } else if (s >= b->shift_from) {
+        for (size_t i = b->shift_from; i < s && i < b->nlines; i++)
+            b->lines[i] += b->shift_by;
+        b->shift_from = s;
+    } else { /* the pending shift starts at s now: lines in [s, old start) only get d */
+        for (size_t i = s; i < b->shift_from && i < b->nlines; i++)
+            b->lines[i] -= b->shift_by;
+        b->shift_from = s;
+    }
+    b->shift_by += d;
+}
+
 bool buf_set(Buffer *b, const char *text, size_t len)
 {
     size_t nl = 1;
@@ -139,6 +173,7 @@ bool buf_set(Buffer *b, const char *text, size_t len)
 
     b->lines[0] = 0;
     b->nlines = 1;
+    b->shift_by = b->shift_from = 0;
     for (size_t i = 0; i < len; i++)
         if (text[i] == '\n')
             b->lines[b->nlines++] = i + 1;
@@ -152,12 +187,12 @@ size_t buf_line_count(const Buffer *b)
 
 size_t buf_line_start(const Buffer *b, size_t line)
 {
-    return line < b->nlines ? b->lines[line] : buf_len(b);
+    return line < b->nlines ? line_at(b, line) : buf_len(b);
 }
 
 size_t buf_line_end(const Buffer *b, size_t line)
 {
-    return line + 1 < b->nlines ? b->lines[line + 1] - 1 : buf_len(b);
+    return line + 1 < b->nlines ? line_at(b, line + 1) - 1 : buf_len(b);
 }
 
 size_t buf_line_of(const Buffer *b, size_t pos)
@@ -166,7 +201,7 @@ size_t buf_line_of(const Buffer *b, size_t pos)
     size_t lo = 0, hi = b->nlines;
     while (hi - lo > 1) {
         size_t mid = lo + (hi - lo) / 2;
-        if (b->lines[mid] <= pos)
+        if (line_at(b, mid) <= pos)
             lo = mid;
         else
             hi = mid;
@@ -194,9 +229,14 @@ bool buf_insert(Buffer *b, size_t pos, const char *s, size_t n)
 
     /* lines after the insertion point move by n; new lines go in after line L */
     size_t L = buf_line_of(b, pos);
+    if (k == 0) {
+        shift_after(b, L, n);
+        return true;
+    }
+    flush_shift(b); /* lines are inserted: the indexes move */
     for (size_t i = L + 1; i < b->nlines; i++)
         b->lines[i] += n;
-    if (k > 0) {
+    {
         memmove(b->lines + L + 1 + k, b->lines + L + 1, (b->nlines - L - 1) * sizeof *b->lines);
         size_t j = L + 1;
         for (size_t i = 0; i < n; i++)
@@ -219,11 +259,15 @@ void buf_delete(Buffer *b, size_t pos, size_t n)
     size_t L = buf_line_of(b, pos);
     size_t M = buf_line_of(b, pos + n);
     size_t removed = M - L;
-    if (removed > 0)
+    if (removed == 0) {
+        shift_after(b, L, (size_t)0 - n);
+    } else {
+        flush_shift(b); /* lines go away: the indexes move */
         memmove(b->lines + L + 1, b->lines + M + 1, (b->nlines - M - 1) * sizeof *b->lines);
-    b->nlines -= removed;
-    for (size_t i = L + 1; i < b->nlines; i++)
-        b->lines[i] -= n;
+        b->nlines -= removed;
+        for (size_t i = L + 1; i < b->nlines; i++)
+            b->lines[i] -= n;
+    }
 
     move_gap(b, pos);
     b->gap_end += n;

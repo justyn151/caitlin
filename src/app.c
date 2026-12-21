@@ -16,6 +16,7 @@
 #include "utf8.h"
 
 #include <ctype.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -93,6 +94,7 @@ static struct {
     bool win_focused;
     uint64_t blink_epoch;
     bool overwrite;     /* Insert key: overwrite mode */
+    unsigned edit_serial; /* changes with every edit of any document */
     int tab_width;      /* settings: columns per tab stop */
     bool blink;         /* settings: the cursor blinks */
     bool autocomplete;  /* settings: the completion list opens by itself */
@@ -786,6 +788,7 @@ static void on_doc_change(Doc *d, size_t pos, size_t ndel, size_t nins)
                 t->curs[k].anchor = map_pos(t->curs[k].anchor, pos, ndel, nins);
             }
         }
+    A.edit_serial++;
     swap_changed(d);
 }
 
@@ -935,6 +938,7 @@ static bool close_tab(int pane, int idx)
     if (views_of(doc) == 0) {
         swap_forget(doc);
         doc_close(d);
+        A.edit_serial++; /* cached find counts may point at it */
         A.docs[doc] = NULL;
     }
     if (A.find.open && A.find.pane == pane && p->ntabs == 0)
@@ -1730,32 +1734,39 @@ static void find_backspace(void)
 }
 
 /* Positions of all matches (malloc'd), in order; *n = count. */
-static size_t *find_all(Doc *d, int *n)
+/* Every match of the find text, left to right, not overlapping (at most max). */
+static size_t *scan_matches(Doc *d, size_t max, size_t *count)
 {
-    *n = 0;
+    *count = 0;
     size_t len = buf_len(&d->buf), k = (size_t)A.find.len;
     if (k == 0 || k > len)
         return NULL;
-    size_t cap = 64, *at = malloc(cap * sizeof *at);
+    size_t cap = 64, n = 0, *at = malloc(cap * sizeof *at);
     const char *text = buf_contiguous(&d->buf);
     bool icase = find_icase();
-    for (size_t i = 0; at && i + k <= len; i++) {
-        bool m = true;
-        for (size_t j = 0; j < k && m; j++)
-            m = icase ? tolower((unsigned char)text[i + j]) == tolower((unsigned char)A.find.text[j])
-                      : text[i + j] == A.find.text[j];
-        if (!m)
-            continue;
-        if ((size_t)*n == cap) {
+    for (size_t i = 0; at && n < max && i + k <= len; i++) {
+        i = text_find(text, i, len - k, A.find.text, k, icase);
+        if (i == SIZE_MAX)
+            break;
+        if (n == cap) {
             size_t *g = realloc(at, cap * 2 * sizeof *at);
             if (!g)
                 break;
             at = g;
             cap *= 2;
         }
-        at[(*n)++] = i;
+        at[n++] = i;
         i += k - 1;
     }
+    *count = n;
+    return at;
+}
+
+static size_t *find_all(Doc *d, int *n)
+{
+    size_t count;
+    size_t *at = scan_matches(d, (size_t)INT_MAX, &count);
+    *n = (int)count;
     return at;
 }
 
@@ -1822,27 +1833,43 @@ static void replace_all(void)
 }
 
 /* Counts matches and which one the main cursor is on (for "3 of 17"). */
+/* "3 of 120" in the find box: the matches are counted once per text and
+ * search, not at every redraw (a 50 MB file takes a moment to scan). */
+#define FIND_COUNT_MAX 1000000
+static struct {
+    const Doc *doc;
+    unsigned serial;
+    char text[FIND_MAX + 1];
+    bool icase;
+    size_t *at, n;
+} FC;
+
 static void find_count(Doc *d, size_t sel_start, int *index, int *total)
 {
-    *index = 0;
-    *total = 0;
-    size_t len = buf_len(&d->buf), n = (size_t)A.find.len;
-    if (n == 0 || n > len)
+    *index = *total = 0;
+    if (A.find.len == 0)
         return;
-    const char *text = buf_contiguous(&d->buf);
     bool icase = find_icase();
-    for (size_t i = 0; i + n <= len && *total < 99999; i++) {
-        bool m = true;
-        for (size_t k = 0; k < n && m; k++)
-            m = icase ? tolower((unsigned char)text[i + k]) == tolower((unsigned char)A.find.text[k])
-                      : text[i + k] == A.find.text[k];
-        if (m) {
-            (*total)++;
-            if (i == sel_start)
-                *index = *total;
-            i += n - 1;
-        }
+    if (!FC.at || FC.doc != d || FC.serial != A.edit_serial || FC.icase != icase ||
+        strcmp(FC.text, A.find.text) != 0) {
+        free(FC.at);
+        FC.at = scan_matches(d, FIND_COUNT_MAX, &FC.n);
+        FC.doc = d;
+        FC.serial = A.edit_serial;
+        FC.icase = icase;
+        snprintf(FC.text, sizeof FC.text, "%s", A.find.text);
     }
+    *total = (int)FC.n;
+    size_t lo = 0, hi = FC.n; /* binary search: is the selection a match? */
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (FC.at[mid] < sel_start)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    if (lo < FC.n && FC.at[lo] == sel_start)
+        *index = (int)lo + 1;
 }
 
 /* ---- autocomplete ------------------------------------------------------------------ */
@@ -2151,6 +2178,8 @@ void app_shutdown(void)
     for (int i = 0; i < MAX_DOCS; i++) /* a normal exit: the swap copies go */
         swap_forget(i);
     recent_free();
+    free(FC.at);
+    memset(&FC, 0, sizeof FC);
     for (int p = 0; p < MAX_PANES; p++)
         for (int i = 0; i < A.panes[p].ntabs; i++)
             free(A.panes[p].tabs[i].curs);
@@ -3623,6 +3652,7 @@ static void open_folder(const char *path)
     for (int i = 0; i < MAX_DOCS; i++) {
         swap_forget(i);
         doc_close(A.docs[i]);
+        A.edit_serial++;
         A.docs[i] = NULL;
     }
     A.split = SPLIT_NONE;

@@ -422,6 +422,31 @@ static bool match_at(const char *text, const char *needle, size_t n, bool icase)
     return true;
 }
 
+size_t text_find(const char *text, size_t lo, size_t hi, const char *needle, size_t n, bool icase)
+{
+    unsigned char c0 = (unsigned char)needle[0];
+    if (!icase || tolower(c0) == toupper(c0)) { /* jump between copies of the first byte */
+        const char *end = text + hi + 1;
+        for (const char *p = text + lo; p < end; p++) {
+            p = memchr(p, c0, (size_t)(end - p));
+            if (!p)
+                break;
+            if (match_at(p, needle, n, icase))
+                return (size_t)(p - text);
+        }
+        return SIZE_MAX;
+    }
+    static unsigned char lower[256];
+    if (!lower['A'])
+        for (int c = 0; c < 256; c++)
+            lower[c] = (unsigned char)tolower(c);
+    unsigned char l0 = lower[c0];
+    for (size_t i = lo; i <= hi; i++)
+        if (lower[(unsigned char)text[i]] == l0 && match_at(text + i, needle, n, true))
+            return i;
+    return SIZE_MAX;
+}
+
 bool doc_find(Doc *d, const char *needle, size_t n, size_t from, bool forward, bool icase,
               size_t *found)
 {
@@ -434,12 +459,11 @@ bool doc_find(Doc *d, const char *needle, size_t n, size_t from, bool forward, b
         from = len;
 
     if (forward) {
-        for (size_t i = from; i <= last; i++)
-            if (match_at(text + i, needle, n, icase))
-                return *found = i, true;
-        for (size_t i = 0; i < from && i <= last; i++)
-            if (match_at(text + i, needle, n, icase))
-                return *found = i, true;
+        size_t i = from <= last ? text_find(text, from, last, needle, n, icase) : SIZE_MAX;
+        if (i == SIZE_MAX && from > 0) /* wrap around */
+            i = text_find(text, 0, from - 1 < last ? from - 1 : last, needle, n, icase);
+        if (i != SIZE_MAX)
+            return *found = i, true;
     } else {
         size_t start = from > 0 ? from - 1 : len;
         if (start > last)

@@ -102,6 +102,9 @@ char *doc_text(Doc *d, size_t pos, size_t n);
 bool doc_find(Doc *d, const char *needle, size_t n, size_t from, bool forward, bool icase,
               size_t *found);
 
+/* First match of needle starting in text[lo..hi] (inclusive), or SIZE_MAX. */
+size_t text_find(const char *text, size_t lo, size_t hi, const char *needle, size_t n, bool icase);
+
 /* Highlighter state at the start of line (computed lazily, cached). */
 SynState doc_syn_state(Doc *d, size_t line);
 
