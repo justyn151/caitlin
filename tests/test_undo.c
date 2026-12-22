@@ -144,12 +144,41 @@ static void test_multi_op_and_find(void)
     doc_close(d);
 }
 
+static void test_groups(void)
+{
+    Doc *d = new_doc();
+    CHECK(d, "open");
+    const Sel *s;
+    int n;
+
+    edit(d, EDIT_OTHER, 1000, 0, 0, "one two");
+    doc_group(d, true); /* a vim `cw` on "two": delete, then type */
+    edit(d, EDIT_OTHER, 2000, 4, 3, "");
+    edit(d, EDIT_TYPE, 2100, 4, 0, "t");
+    edit(d, EDIT_TYPE, 2200, 5, 0, "en");
+    doc_group(d, false);
+    edit(d, EDIT_TYPE, 2300, 7, 0, "!"); /* typing after the group doesn't join it */
+    CHECK(text_is(d, "one ten!"), "after edits");
+
+    CHECK(doc_undo(d, &s, &n), "undo !");
+    CHECK(text_is(d, "one ten"), "after undo 1");
+    CHECK(doc_undo(d, &s, &n), "undo group");
+    CHECK(text_is(d, "one two"), "group undone whole");
+    CHECK(n == 1 && s[0].head == 4, "cursor where the group started");
+    CHECK(doc_redo(d, &s, &n), "redo group");
+    CHECK(text_is(d, "one ten"), "group redone whole");
+    CHECK(doc_undo(d, &s, &n) && doc_undo(d, &s, &n), "undo to the start");
+    CHECK(text_is(d, ""), "empty");
+    doc_close(d);
+}
+
 int main(void)
 {
     test_basic();
     test_merge_typing();
     test_modified_after_save_point();
     test_multi_op_and_find();
+    test_groups();
     if (failures) {
         printf("%d failure(s)\n", failures);
         return 1;

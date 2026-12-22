@@ -260,8 +260,8 @@ void doc_begin(Doc *d, int kind, const Sel *sels, int nsels, uint64_t now)
     /* keep typing in the same undo step: same kind, soon after, cursors where it left them */
     if (kind != EDIT_OTHER && d->nundo > 0) {
         UndoTxn *top = &d->undo[d->nundo - 1];
-        if (top->kind == kind && now - top->time < MERGE_MS && top->id != d->saved_id &&
-            sels_equal(top->after, top->nafter, sels, nsels)) {
+        if (top->kind == kind && top->group == d->group && now - top->time < MERGE_MS &&
+            top->id != d->saved_id && sels_equal(top->after, top->nafter, sels, nsels)) {
             top->time = now;
             return;
         }
@@ -271,6 +271,7 @@ void doc_begin(Doc *d, int kind, const Sel *sels, int nsels, uint64_t now)
     t.kind = kind;
     t.time = now;
     t.id = ++d->next_id;
+    t.group = d->group;
     t.before = copy_sels(sels, nsels);
     t.nbefore = t.before ? nsels : 0;
     if (!push_txn(&d->undo, &d->nundo, &d->undo_cap, &t))
@@ -342,7 +343,7 @@ void doc_end(Doc *d, const Sel *sels, int nsels)
     update_modified(d);
 }
 
-bool doc_undo(Doc *d, const Sel **sels, int *nsels)
+static bool undo_one(Doc *d, const Sel **sels, int *nsels)
 {
     if (d->in_txn || d->nundo == 0)
         return false;
@@ -364,7 +365,7 @@ bool doc_undo(Doc *d, const Sel **sels, int *nsels)
     return true;
 }
 
-bool doc_redo(Doc *d, const Sel **sels, int *nsels)
+static bool redo_one(Doc *d, const Sel **sels, int *nsels)
 {
     if (d->in_txn || d->nredo == 0)
         return false;
@@ -385,6 +386,34 @@ bool doc_redo(Doc *d, const Sel **sels, int *nsels)
     }
     update_modified(d);
     return true;
+}
+
+bool doc_undo(Doc *d, const Sel **sels, int *nsels)
+{
+    if (d->in_txn || d->nundo == 0)
+        return false;
+    unsigned g = d->undo[d->nundo - 1].group;
+    undo_one(d, sels, nsels);
+    while (g && d->nundo > 0 && d->undo[d->nundo - 1].group == g)
+        undo_one(d, sels, nsels);
+    return true;
+}
+
+bool doc_redo(Doc *d, const Sel **sels, int *nsels)
+{
+    if (d->in_txn || d->nredo == 0)
+        return false;
+    unsigned g = d->redo[d->nredo - 1].group;
+    redo_one(d, sels, nsels);
+    while (g && d->nredo > 0 && d->redo[d->nredo - 1].group == g)
+        redo_one(d, sels, nsels);
+    return true;
+}
+
+void doc_group(Doc *d, bool on)
+{
+    static unsigned next = 0;
+    d->group = on ? ++next : 0;
 }
 
 char *doc_text(Doc *d, size_t pos, size_t n)

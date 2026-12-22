@@ -2859,6 +2859,9 @@ static bool same_nocase(const char *a, const char *b)
     return *a == *b;
 }
 
+static void vim_enable(bool on);
+static bool vim_enabled(void);
+
 void app_apply_settings(const Settings *s)
 {
     if (same_nocase(s->theme, theme_dark.name) || same_nocase(s->theme, "Phosphor")) /* Dark replaced it */
@@ -2875,6 +2878,7 @@ void app_apply_settings(const Settings *s)
     A.trim_whitespace = s->trim_whitespace != 0;
     A.final_newline = s->final_newline != 0;
     render_set_crt(s->crt > 0);
+    vim_enable(s->vim > 0);
 }
 
 /* settings.ini was saved from the editor: apply it now. */
@@ -2906,6 +2910,7 @@ void app_store_settings(Settings *s)
     s->line_numbers = A.line_numbers ? 1 : 0;
     s->sidebar_w = A.side_w;
     s->crt = render_crt() ? 1 : 0;
+    s->vim = vim_enabled() ? 1 : 0;
 }
 
 uint32_t app_clear_color(void)
@@ -3147,6 +3152,13 @@ static void draw_find_box(Screen *s, Pane *p, Doc *d, Tab *tab, bool focused)
     }
 }
 
+/* vim mode (see its section below) */
+static bool vim_block(void);
+static size_t vim_head(Tab *t, size_t head);
+static void vim_label(char *buf, size_t cap);
+static const char *vim_cmdline(void);
+static bool vim_enabled(void);
+
 static void draw_pane(Screen *s, int pi, bool focused)
 {
     const Theme *t = A.theme;
@@ -3196,8 +3208,9 @@ static void draw_pane(Screen *s, int pi, bool focused)
 
     /* scroll so the main cursor is visible, but only after it moved: the wheel
      * can scroll the view away from the cursor */
-    size_t cline = buf_line_of(&d->buf, pc->head);
-    int ccol = col_of(d, pc->head);
+    size_t chead = vim_head(tab, pc->head);
+    size_t cline = buf_line_of(&d->buf, chead);
+    int ccol = col_of(d, chead);
     if (tab->follow) {
         if (cline < tab->top)
             tab->top = cline;
@@ -3277,31 +3290,43 @@ static void draw_pane(Screen *s, int pi, bool focused)
         ui_vscroll(s, r.x + r.w - 1, by, bh, (int)tab->top, bh, (int)nlines, t);
 
     /* bottom border: modified marker + line:col on the left, file info on the right */
-    char info[64];
-    if (tab->ncurs > 1)
+    char info[300];
+    const char *cmdline = focused ? vim_cmdline() : NULL;
+    if (cmdline) /* vim's : / ? line takes the left of the border */
+        snprintf(info, sizeof info, " %s ", cmdline);
+    else if (tab->ncurs > 1)
         snprintf(info, sizeof info, " %s%zu:%d  %d cursors ", d->modified ? "* " : "", cline + 1,
                  ccol + 1, tab->ncurs);
     else
         snprintf(info, sizeof info, " %s%zu:%d ", d->modified ? "* " : "", cline + 1, ccol + 1);
     int ilen = screen_text(s, r.x + 2, r.y + r.h - 1, r.w - 4, info, t->info, t->bg, 0);
-    char kind[112];
+    char kind[112], mode[64] = "";
+    if (focused && vim_enabled()) {
+        vim_label(mode, sizeof mode - 2);
+        strcat(mode, "  ");
+    }
     if (focused && A.note[0])
         snprintf(kind, sizeof kind, " %s ", A.note);
     else
-        snprintf(kind, sizeof kind, " %s%s%s  %s ", focused && A.overwrite ? "Ovr  " : "",
+        snprintf(kind, sizeof kind, " %s%s%s%s  %s ", mode, focused && A.overwrite ? "Ovr  " : "",
                  d->is_new ? "New  " : "", syntax_lang_name(d->lang), d->crlf ? "CRLF" : "LF");
     int klen = text_width(kind);
     int kx = r.x + r.w - 2 - klen;
     if (kx > r.x + 2 + ilen)
         screen_text(s, kx, r.y + r.h - 1, klen, kind, t->info, t->bg, 0);
 
-    if (focused) {
+    if (focused && cmdline) { /* the cursor is on the : line */
+        s->cursor_visible = true;
+        s->cursor_block = false;
+        s->cursor_x = clampi(r.x + 3 + text_width(cmdline), r.x, r.x + r.w - 2);
+        s->cursor_y = r.y + r.h - 1;
+    } else if (focused) {
         int sx = ccol - tab->left, sy = (int)(cline - tab->top);
         if (cline >= tab->top && sy < bh && sx >= 0 && sx < tw) {
             /* blink while the window has focus; steady when it doesn't */
             uint64_t since = plat_ticks_ms() - A.blink_epoch;
             s->cursor_visible = !A.blink || !A.win_focused || (since / BLINK_MS) % 2 == 0;
-            s->cursor_block = A.overwrite;
+            s->cursor_block = A.overwrite || vim_block();
             s->cursor_x = p->text_x + sx;
             s->cursor_y = by + sy;
         }
@@ -5956,6 +5981,1981 @@ static void cmd_split_side(void) { set_split(SPLIT_SIDE); }
 static void cmd_split_stack(void) { set_split(SPLIT_STACK); }
 static void cmd_split_none(void) { set_split(SPLIT_NONE); }
 
+/* ---- vim mode ---------------------------------------------------------------------------
+ * Optional (vim_mode in settings.ini, or the palette). Normal, insert, visual and visual
+ * line modes; counts, operators (d c y > < g~ gu gU) with motions and text objects, the
+ * unnamed register (shared with the system clipboard), . repeat, / ? n N * #, and a few
+ * : commands. Insert mode is cedit's own editing; Esc goes back to normal mode.
+ * Keys arrive as EV_KEY (special keys, Ctrl combos) and EV_TEXT (characters, so "$" and
+ * "G" work on any keyboard layout); both become tokens in V.keys, and the command typed
+ * so far is parsed again with each token until it is complete. */
+
+enum { VM_NORMAL, VM_INSERT, VM_VISUAL, VM_VLINE };
+enum { VP_DONE, VP_MORE, VP_BAD };
+
+#define VK_CTRL(c) (0x40000 | (c))
+#define VIM_KEYS   32
+#define VIM_BIG    (INT_MAX / 2) /* goal column for $: the end of every line */
+
+typedef struct {
+    size_t pos;
+    bool linewise, inclusive;
+    bool keep_goal, end_goal; /* j/k keep the column; $ sticks to line ends */
+} Motion;
+
+static struct {
+    bool on;
+    int mode;
+    size_t vstart, vpos;        /* visual mode: where it began, the cursor */
+    Tab *vtab;
+    int keys[VIM_KEYS];         /* the command typed so far */
+    int nkeys;
+    char *reg;                  /* the unnamed register */
+    bool reg_lines;
+    int fkind;                  /* last f/t/F/T and its character, for ; and , */
+    int fch;
+    bool search_back;           /* last search went up (? or #) */
+    bool cmd;                   /* the : / ? line is open */
+    char cmdtype;
+    char cmdbuf[256];
+    int cmdlen;
+    size_t vis_la, vis_lb;      /* lines of the visual selection : was opened from */
+    bool from_visual;
+    int dot[VIM_KEYS];          /* the last change, for . */
+    int ndot;
+    char *dot_text;             /* and what was typed in insert mode after it */
+    bool dot_pending;
+    bool no_record;             /* the command isn't one . repeats (u, ., visual mode) */
+    bool replaying;             /* . is running the last change again */
+    size_t ins_start, ins_len0; /* insert mode began here, with the document this long */
+    Doc *ins_doc, *group_doc;
+} V;
+
+static Doc *live_doc(Doc *d)
+{
+    for (int i = 0; d && i < MAX_DOCS; i++)
+        if (A.docs[i] == d)
+            return d;
+    return NULL;
+}
+
+static void vim_group_end(void)
+{
+    if (live_doc(V.group_doc))
+        doc_group(V.group_doc, false);
+    V.group_doc = NULL;
+}
+
+/* Does vim get this key? Not in dialogs, the explorer, the output panel or the find box. */
+static bool vim_active(void)
+{
+    return V.on && !D.kind && A.focus >= 0 && !O.focused && focused_tab() &&
+           !(A.find.open && A.find.focused && A.find.pane == A.focus);
+}
+
+static bool vim_block(void)
+{
+    return V.on && V.mode != VM_INSERT;
+}
+
+/* The cursor to draw: in visual mode the selection's end isn't the cursor. */
+static size_t vim_head(Tab *t, size_t head)
+{
+    return V.on && (V.mode == VM_VISUAL || V.mode == VM_VLINE) && t == V.vtab ? V.vpos : head;
+}
+
+/* ---- positions ---- */
+
+static char vat(Doc *d, size_t p)
+{
+    return p < buf_len(&d->buf) ? buf_at(&d->buf, p) : '\n';
+}
+
+static size_t vline_of(Doc *d, size_t p) { return buf_line_of(&d->buf, p); }
+static size_t vls(Doc *d, size_t line) { return buf_line_start(&d->buf, line); }
+static size_t vle(Doc *d, size_t line) { return buf_line_end(&d->buf, line); }
+
+/* Normal mode never rests on a line break, except on an empty line. */
+static size_t vim_clamp(Doc *d, size_t p)
+{
+    size_t line = vline_of(d, p), s = vls(d, line), e = vle(d, line);
+    return p >= e && e > s ? prev_char(d, e) : p;
+}
+
+static void vim_set(Tab *t, size_t pos, bool keep_goal)
+{
+    Doc *d = tab_doc(t);
+    t->ncurs = 1;
+    Cur *c = &t->curs[0];
+    int goal = c->goal;
+    c->primary = true;
+    c->head = c->anchor = pos;
+    c->goal = keep_goal ? goal : col_of(d, pos);
+    t->follow = true;
+}
+
+/* 0 = blank (and line breaks), 1 = word, 2 = other; WORDs (big) have no 2. */
+static int vcls(char c, bool big)
+{
+    if (c == ' ' || c == '\t' || c == '\n')
+        return 0;
+    return big || char_class(c) == 1 ? 1 : 2;
+}
+
+static size_t char_start(Doc *d, size_t p)
+{
+    while (p > 0 && ((unsigned char)vat(d, p) & 0xC0) == 0x80)
+        p--;
+    return p;
+}
+
+static size_t vim_w(Doc *d, size_t p, bool big)
+{
+    size_t len = buf_len(&d->buf);
+    if (p >= len)
+        return len;
+    int c = vcls(vat(d, p), big);
+    if (c)
+        while (p < len && vcls(vat(d, p), big) == c)
+            p++;
+    while (p < len && vcls(vat(d, p), big) == 0) {
+        if (vat(d, p) == '\n' && p + 1 < len && vat(d, p + 1) == '\n')
+            return p + 1; /* an empty line is a word */
+        p++;
+    }
+    return p;
+}
+
+static size_t vim_e(Doc *d, size_t p, bool big)
+{
+    size_t len = buf_len(&d->buf);
+    if (p + 1 >= len)
+        return p;
+    p++;
+    while (p < len && vcls(vat(d, p), big) == 0)
+        p++;
+    if (p >= len)
+        return char_start(d, len - 1);
+    int c = vcls(vat(d, p), big);
+    while (p + 1 < len && vcls(vat(d, p + 1), big) == c)
+        p++;
+    return char_start(d, p);
+}
+
+static size_t vim_b(Doc *d, size_t p, bool big)
+{
+    if (p == 0)
+        return 0;
+    p--;
+    while (p > 0 && vcls(vat(d, p), big) == 0) {
+        if (vat(d, p) == '\n' && vat(d, p - 1) == '\n')
+            return p;
+        p--;
+    }
+    int c = vcls(vat(d, p), big);
+    if (c)
+        while (p > 0 && vcls(vat(d, p - 1), big) == c)
+            p--;
+    return p;
+}
+
+static size_t vim_ge(Doc *d, size_t p, bool big)
+{
+    int c = vcls(vat(d, p), big);
+    if (c)
+        while (p > 0 && vcls(vat(d, p - 1), big) == c)
+            p--;
+    if (p == 0)
+        return 0;
+    p--;
+    while (p > 0 && vcls(vat(d, p), big) == 0) {
+        if (vat(d, p) == '\n' && vat(d, p - 1) == '\n')
+            return p;
+        p--;
+    }
+    return char_start(d, p);
+}
+
+static int utf8_put(uint32_t cp, char *out)
+{
+    if (cp < 0x80) {
+        out[0] = (char)cp;
+        return 1;
+    }
+    if (cp < 0x800) {
+        out[0] = (char)(0xC0 | (cp >> 6));
+        out[1] = (char)(0x80 | (cp & 0x3F));
+        return 2;
+    }
+    if (cp < 0x10000) {
+        out[0] = (char)(0xE0 | (cp >> 12));
+        out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[2] = (char)(0x80 | (cp & 0x3F));
+        return 3;
+    }
+    out[0] = (char)(0xF0 | (cp >> 18));
+    out[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+    out[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+    out[3] = (char)(0x80 | (cp & 0x3F));
+    return 4;
+}
+
+static bool vmatch(Doc *d, size_t p, const char *s, int n)
+{
+    for (int i = 0; i < n; i++)
+        if (vat(d, p + (size_t)i) != s[i])
+            return false;
+    return true;
+}
+
+/* f t F T: the count'th ch on the line. */
+static bool vim_find_char(Doc *d, size_t p, int kind, int ch, int count, size_t *out)
+{
+    char enc[4];
+    int n = utf8_put((uint32_t)ch, enc);
+    size_t line = vline_of(d, p), s = vls(d, line), e = vle(d, line);
+    bool fwd = kind == 'f' || kind == 't';
+    size_t q = p;
+    for (int k = 0; k < count; k++) {
+        bool found = false;
+        if (fwd) {
+            for (size_t i = next_char(d, kind == 't' && k == 0 ? p : q); i + (size_t)n <= e; i = next_char(d, i))
+                if (vmatch(d, i, enc, n)) {
+                    q = i;
+                    found = true;
+                    break;
+                }
+        } else {
+            for (size_t i = q; i > s;) {
+                i = prev_char(d, i);
+                if (vmatch(d, i, enc, n)) {
+                    q = i;
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if (!found)
+            return false;
+    }
+    if (kind == 't')
+        q = prev_char(d, q);
+    else if (kind == 'T')
+        q = next_char(d, q);
+    *out = q;
+    return true;
+}
+
+static bool vim_search_from(Tab *t, size_t pos, bool back, int count, size_t *out)
+{
+    Doc *d = tab_doc(t);
+    if (A.find.len == 0) {
+        snprintf(A.note, sizeof A.note, "No previous search");
+        return false;
+    }
+    bool wrapped = false;
+    for (int k = 0; k < count; k++) {
+        size_t at;
+        if (!doc_find(d, A.find.text, (size_t)A.find.len, back ? pos : pos + 1, !back, find_icase(), &at)) {
+            snprintf(A.note, sizeof A.note, "Pattern not found: %.60s", A.find.text);
+            return false;
+        }
+        wrapped |= back ? at >= pos : at <= pos;
+        pos = at;
+    }
+    if (wrapped)
+        snprintf(A.note, sizeof A.note, back ? "Search hit TOP, continuing at BOTTOM"
+                                              : "Search hit BOTTOM, continuing at TOP");
+    *out = pos;
+    return true;
+}
+
+/* * and #: search for the word under (or after) the cursor. */
+static bool vim_star(Tab *t, size_t pos)
+{
+    Doc *d = tab_doc(t);
+    size_t e = vle(d, vline_of(d, pos)), a, b;
+    while (pos < e && char_class(vat(d, pos)) != 1)
+        pos++;
+    if (!word_at(d, pos, &a, &b) || b - a > FIND_MAX) {
+        snprintf(A.note, sizeof A.note, "No word under the cursor");
+        return false;
+    }
+    buf_copy(&d->buf, a, b - a, A.find.text);
+    A.find.text[b - a] = '\0';
+    A.find.len = (int)(b - a);
+    return true;
+}
+
+static int vim_digits(const int *k, int n, int *i, int *count)
+{
+    int c = 0;
+    bool any = false;
+    while (*i < n && k[*i] >= '0' && k[*i] <= '9' && (any || k[*i] != '0')) {
+        c = c * 10 + (k[*i] - '0');
+        if (c > 99999)
+            c = 99999;
+        any = true;
+        (*i)++;
+    }
+    *count = any ? c : 1;
+    return any;
+}
+
+/* A motion at k[*i] from `from`. */
+static int vim_motion(Tab *t, const int *k, int n, int *i, size_t from, int count, bool counted, Motion *m)
+{
+    Doc *d = tab_doc(t);
+    Pane *pane = focused_pane();
+    size_t len = buf_len(&d->buf), nlines = buf_line_count(&d->buf);
+    size_t line = vline_of(d, from), p = from;
+    Cur *c = primary(t);
+    *m = (Motion){ from, false, false, false, false };
+    if (*i >= n)
+        return VP_MORE;
+    int key = k[(*i)++];
+    switch (key) {
+    case 'h':
+    case KEY_LEFT:
+    case KEY_BACKSPACE:
+        for (int j = 0; j < count && p > vls(d, line); j++)
+            p = prev_char(d, p);
+        break;
+    case 'l':
+    case ' ':
+    case KEY_RIGHT:
+        for (int j = 0; j < count && p < vle(d, line); j++)
+            p = next_char(d, p);
+        break;
+    case 'j':
+    case 'k':
+    case KEY_DOWN:
+    case KEY_UP:
+    case VK_CTRL('d'):
+    case VK_CTRL('u'):
+    case KEY_PAGE_DOWN:
+    case KEY_PAGE_UP: {
+        bool down = key == 'j' || key == KEY_DOWN || key == VK_CTRL('d') || key == KEY_PAGE_DOWN;
+        size_t step = (size_t)count;
+        int rows = pane ? pane->body_h : 20;
+        if (key == VK_CTRL('d') || key == VK_CTRL('u'))
+            step = (size_t)(rows / 2 > 0 ? rows / 2 : 1);
+        else if (key == KEY_PAGE_DOWN || key == KEY_PAGE_UP)
+            step = (size_t)(rows > 2 ? rows - 2 : 1);
+        if (key == VK_CTRL('d') || key == VK_CTRL('u') || key == KEY_PAGE_DOWN || key == KEY_PAGE_UP) {
+            if (down) /* the view moves with the cursor */
+                t->top = t->top + step < nlines ? t->top + step : t->top;
+            else
+                t->top = t->top > step ? t->top - step : 0;
+        }
+        size_t to = down ? (line + step < nlines ? line + step : nlines - 1) : (line > step ? line - step : 0);
+        if (to == line && (key == 'j' || key == 'k' || key == KEY_DOWN || key == KEY_UP))
+            return VP_BAD;
+        p = pos_at_col(d, to, c->goal);
+        m->linewise = m->keep_goal = true;
+        break;
+    }
+    case '+':
+    case KEY_ENTER:
+    case '-':
+    case '_': {
+        size_t to = key == '-' ? (line > (size_t)count ? line - (size_t)count : 0)
+                  : key == '_' ? (line + (size_t)count - 1 < nlines ? line + (size_t)count - 1 : nlines - 1)
+                               : (line + (size_t)count < nlines ? line + (size_t)count : nlines - 1);
+        p = indent_end(d, to);
+        m->linewise = true;
+        break;
+    }
+    case 'w':
+    case 'W':
+        for (int j = 0; j < count; j++)
+            p = vim_w(d, p, key == 'W');
+        break;
+    case 'b':
+    case 'B':
+        for (int j = 0; j < count; j++)
+            p = vim_b(d, p, key == 'B');
+        break;
+    case 'e':
+    case 'E':
+        for (int j = 0; j < count; j++)
+            p = vim_e(d, p, key == 'E');
+        m->inclusive = true;
+        break;
+    case '0':
+    case KEY_HOME:
+        p = vls(d, line);
+        break;
+    case '^':
+        p = indent_end(d, line);
+        break;
+    case '$':
+    case KEY_END: {
+        size_t to = line + (size_t)count - 1 < nlines ? line + (size_t)count - 1 : nlines - 1;
+        p = vim_clamp(d, vle(d, to));
+        m->inclusive = m->end_goal = true;
+        break;
+    }
+    case 'G':
+        p = indent_end(d, counted ? ((size_t)count <= nlines ? (size_t)count - 1 : nlines - 1) : nlines - 1);
+        m->linewise = true;
+        break;
+    case 'g': {
+        if (*i >= n)
+            return VP_MORE;
+        int g = k[(*i)++];
+        if (g == 'g') {
+            p = indent_end(d, counted ? ((size_t)count <= nlines ? (size_t)count - 1 : nlines - 1) : 0);
+            m->linewise = true;
+        } else if (g == 'e' || g == 'E') {
+            for (int j = 0; j < count; j++)
+                p = vim_ge(d, p, g == 'E');
+            m->inclusive = true;
+        } else if (g == '_') {
+            size_t to = line + (size_t)count - 1 < nlines ? line + (size_t)count - 1 : nlines - 1;
+            size_t e = vle(d, to), s = vls(d, to);
+            while (e > s && (vat(d, e - 1) == ' ' || vat(d, e - 1) == '\t'))
+                e--;
+            p = e > s ? prev_char(d, e) : s;
+            m->inclusive = true;
+        } else {
+            return VP_BAD;
+        }
+        break;
+    }
+    case '}':
+    case '{':
+        for (int j = 0; j < count; j++) {
+            size_t ln = vline_of(d, p), kk;
+            if (key == '}') {
+                kk = ln + 1;
+                while (kk < nlines && !(line_blank(d, kk) && !line_blank(d, kk - 1)))
+                    kk++;
+                p = kk < nlines ? vls(d, kk) : len;
+            } else {
+                kk = ln;
+                while (kk > 0 && !(line_blank(d, kk - 1) && !line_blank(d, kk)))
+                    kk--;
+                p = vls(d, kk > 0 ? kk - 1 : 0);
+            }
+        }
+        break;
+    case '%': {
+        size_t e = vle(d, line), q = p, out;
+        while (q < e && !strchr("()[]{}", vat(d, q)))
+            q++;
+        if (q >= e || !match_bracket(d, q, &out))
+            return VP_BAD;
+        p = out;
+        m->inclusive = true;
+        break;
+    }
+    case 'f':
+    case 't':
+    case 'F':
+    case 'T':
+        if (*i >= n)
+            return VP_MORE;
+        if (k[*i] >= KEY_SPECIAL)
+            return VP_BAD;
+        V.fkind = key;
+        V.fch = k[(*i)++];
+        if (!vim_find_char(d, p, key, V.fch, count, &p))
+            return VP_BAD;
+        m->inclusive = key == 'f' || key == 't';
+        break;
+    case ';':
+    case ',': {
+        if (!V.fkind)
+            return VP_BAD;
+        int kind = V.fkind;
+        if (key == ',')
+            kind = kind == 'f' ? 'F' : kind == 'F' ? 'f' : kind == 't' ? 'T' : 't';
+        size_t q = p;
+        if ((kind == 't' || kind == 'T') && count == 1) { /* don't stick next to the last match */
+            size_t nq;
+            if (vim_find_char(d, p, kind, V.fch, 1, &nq) && nq == p &&
+                !vim_find_char(d, p, kind, V.fch, 2, &q))
+                return VP_BAD;
+            if (nq != p)
+                q = nq;
+        } else if (!vim_find_char(d, p, kind, V.fch, count, &q)) {
+            return VP_BAD;
+        }
+        p = q;
+        m->inclusive = kind == 'f' || kind == 't';
+        break;
+    }
+    case 'H':
+    case 'M':
+    case 'L': {
+        int rows = pane ? pane->body_h : 20;
+        size_t top = t->top, bot = t->top + (size_t)rows - 1;
+        if (bot >= nlines)
+            bot = nlines - 1;
+        size_t to = key == 'H' ? top + (size_t)count - 1 : key == 'L' ? (bot > (size_t)count - 1 ? bot - (size_t)count + 1 : 0)
+                                                        : top + (bot - top) / 2;
+        if (to > bot)
+            to = bot;
+        if (to < top)
+            to = top;
+        p = indent_end(d, to);
+        m->linewise = true;
+        break;
+    }
+    case 'n':
+    case 'N':
+        if (!vim_search_from(t, p, (key == 'N') != V.search_back, count, &p))
+            return VP_BAD;
+        break;
+    case '*':
+    case '#':
+        if (!vim_star(t, p))
+            return VP_BAD;
+        V.search_back = key == '#';
+        if (!vim_search_from(t, p, V.search_back, count, &p))
+            return VP_BAD;
+        break;
+    default:
+        return VP_BAD;
+    }
+    m->pos = p;
+    return VP_DONE;
+}
+
+/* Text objects: iw aw iW aW, i" a" i' a' i` a`, i( a( ib i[ i{ iB i< (and the closing
+ * brackets), ip ap. */
+static bool vim_object(Doc *d, size_t p, bool around, int obj, size_t *a, size_t *b, bool *lines)
+{
+    size_t line = vline_of(d, p), ls = vls(d, line), le = vle(d, line);
+    *lines = false;
+    if (obj == 'w' || obj == 'W') {
+        bool big = obj == 'W';
+        if (le == ls)
+            return false;
+        if (p >= le)
+            p = prev_char(d, le);
+        int c = vcls(vat(d, p), big);
+        size_t s = p, e = p;
+        while (s > ls && vcls(vat(d, s - 1), big) == c)
+            s--;
+        while (e < le && vcls(vat(d, e), big) == c)
+            e++;
+        if (around) {
+            if (c != 0) {
+                size_t e2 = e;
+                while (e2 < le && vcls(vat(d, e2), big) == 0)
+                    e2++;
+                if (e2 > e)
+                    e = e2;
+                else
+                    while (s > ls && vcls(vat(d, s - 1), big) == 0)
+                        s--;
+            } else if (e < le) {
+                int c2 = vcls(vat(d, e), big);
+                while (e < le && vcls(vat(d, e), big) == c2)
+                    e++;
+            }
+        }
+        *a = s;
+        *b = e;
+        return true;
+    }
+    if (obj == '"' || obj == '\'' || obj == '`') {
+        /* pair the quotes on the line from its start; take the pair around the
+         * cursor, else the first one after it */
+        size_t q1 = SIZE_MAX;
+        for (size_t i = ls; i < le; i++) {
+            char ch = vat(d, i);
+            if (ch == '\\') {
+                i++;
+                continue;
+            }
+            if (ch != (char)obj)
+                continue;
+            if (q1 == SIZE_MAX) {
+                q1 = i;
+                continue;
+            }
+            if (p <= i) {
+                *a = around ? q1 : q1 + 1;
+                *b = around ? i + 1 : i;
+                return true;
+            }
+            q1 = SIZE_MAX;
+        }
+        return false;
+    }
+    if (obj == 'p') {
+        size_t nlines = buf_line_count(&d->buf);
+        bool blank = line_blank(d, line);
+        size_t la = line, lb = line;
+        while (la > 0 && line_blank(d, la - 1) == blank)
+            la--;
+        while (lb + 1 < nlines && line_blank(d, lb + 1) == blank)
+            lb++;
+        if (around)
+            while (lb + 1 < nlines && line_blank(d, lb + 1) != blank)
+                lb++;
+        *a = vls(d, la);
+        *b = vls(d, lb);
+        *lines = true;
+        return true;
+    }
+    char open, close;
+    switch (obj) {
+    case '(': case ')': case 'b': open = '('; close = ')'; break;
+    case '[': case ']': open = '['; close = ']'; break;
+    case '{': case '}': case 'B': open = '{'; close = '}'; break;
+    case '<': case '>': open = '<'; close = '>'; break;
+    default: return false;
+    }
+    size_t o, cl;
+    if (vat(d, p) == open)
+        o = p;
+    else if (vat(d, p) == close) {
+        if (!match_bracket(d, p, &o))
+            return false;
+    } else if (p == 0 || !scan_bracket(d, p - 1, false, close, open, &o)) {
+        return false;
+    }
+    if (!scan_bracket(d, o + 1, true, open, close, &cl))
+        return false;
+    if (around) {
+        *a = o;
+        *b = cl + 1;
+        return true;
+    }
+    size_t s = o + 1, e = cl;
+    /* a block on lines of its own: just the lines inside */
+    if (vat(d, s) == '\n' && s < e) {
+        size_t cline = vline_of(d, cl);
+        bool closer_alone = indent_end(d, cline) == cl;
+        s++;
+        if (closer_alone)
+            e = vls(d, cline);
+    }
+    *a = s;
+    *b = e < s ? s : e;
+    return true;
+}
+
+/* ---- edits ---- */
+
+static void vim_edit(Tab *t, size_t a, size_t b, const char *s, size_t n, size_t cursor)
+{
+    Doc *d = tab_doc(t);
+    Sel *before = sels_of(t);
+    doc_begin(d, EDIT_OTHER, before, before ? t->ncurs : 0, plat_ticks_ms());
+    if (!doc_replace(d, a, b - a, s, n))
+        error_box("cedit", "Out of memory: the edit could not be completed.");
+    vim_set(t, cursor, false);
+    Sel *after = sels_of(t);
+    doc_end(d, after, after ? t->ncurs : 0);
+    free(after);
+    free(before);
+}
+
+static void vim_yank(Doc *d, size_t a, size_t b, bool lines)
+{
+    char *s = doc_text(d, a, b - a);
+    if (!s)
+        return;
+    size_t n = strlen(s);
+    if (lines && (n == 0 || s[n - 1] != '\n')) {
+        char *s2 = realloc(s, n + 2);
+        if (!s2) {
+            free(s);
+            return;
+        }
+        s = s2;
+        s[n++] = '\n';
+        s[n] = '\0';
+    }
+    free(V.reg);
+    V.reg = s;
+    V.reg_lines = lines;
+    plat_set_clipboard(s);
+    free(A.line_clip); /* so Ctrl+V in insert mode pastes yanked lines as lines too */
+    A.line_clip = lines ? dup_str(s) : NULL;
+}
+
+/* The register, or the system clipboard when something else was copied since. */
+static char *vim_reg_get(bool *lines)
+{
+    char *clip = plat_get_clipboard();
+    if (clip) {
+        size_t w = 0;
+        for (size_t r = 0; clip[r]; r++)
+            if (!(clip[r] == '\r' && clip[r + 1] == '\n'))
+                clip[w++] = clip[r];
+        clip[w] = '\0';
+        if (*clip && (!V.reg || strcmp(clip, V.reg) != 0)) {
+            *lines = clip[w - 1] == '\n';
+            return clip;
+        }
+        free(clip);
+    }
+    if (!V.reg)
+        return NULL;
+    *lines = V.reg_lines;
+    return dup_str(V.reg);
+}
+
+static void vim_insert_at(Tab *t, size_t pos)
+{
+    Doc *d = tab_doc(t);
+    vim_set(t, pos, false);
+    V.mode = VM_INSERT;
+    V.ins_doc = d;
+    V.ins_start = pos;
+    V.ins_len0 = buf_len(&d->buf);
+}
+
+static void case_change(char *s, char op)
+{
+    for (; *s; s++) {
+        unsigned char u = (unsigned char)*s;
+        if (op == 'u' || (op == '~' && isupper(u)))
+            *s = (char)tolower(u);
+        else if (op == 'U' || (op == '~' && islower(u)))
+            *s = (char)toupper(u);
+    }
+}
+
+/* Indents or outdents lines la..lb `levels` times. */
+static void vim_shift(Tab *t, size_t la, size_t lb, bool out, int levels)
+{
+    Doc *d = tab_doc(t);
+    for (int k = 0; k < levels; k++) {
+        t->ncurs = 1;
+        t->curs[0] = (Cur){ vls(d, la), vle(d, lb), 0, true };
+        indent_lines(t, out);
+    }
+    vim_set(t, indent_end(d, la), false);
+}
+
+/* Runs operator op over [a, b), or over the lines of a..b when lines. */
+static void vim_apply(Tab *t, char op, size_t a, size_t b, bool lines, int levels)
+{
+    Doc *d = tab_doc(t);
+    size_t len = buf_len(&d->buf), nlines = buf_line_count(&d->buf);
+    size_t la = vline_of(d, a), lb = vline_of(d, b);
+    if (lines || op == '>' || op == '<') {
+        if (op == '>' || op == '<') {
+            vim_shift(t, la, lb, op == '<', levels);
+            return;
+        }
+        size_t s = vls(d, la), e = lb + 1 < nlines ? vls(d, lb + 1) : len;
+        if (op == 'y') {
+            vim_yank(d, s, e, true);
+            vim_set(t, a, true);
+            return;
+        }
+        if (op == 'd') {
+            vim_yank(d, s, e, true);
+            size_t ds = s;
+            if (e == len && la > 0)
+                ds = s - 1; /* the last lines: take the line break before them */
+            vim_edit(t, ds, e, "", 0, ds);
+            size_t nl = e == len && la > 0 ? la - 1 : la; /* the line now in their place */
+            if (nl >= buf_line_count(&d->buf))
+                nl = buf_line_count(&d->buf) - 1;
+            vim_set(t, vim_clamp(d, indent_end(d, nl)), false);
+            return;
+        }
+        if (op == 'c') {
+            vim_yank(d, s, e, true);
+            size_t ind = indent_end(d, la) - s;
+            size_t ce = lb + 1 < nlines ? e - 1 : e;
+            char *keep = doc_text(d, s, ind);
+            vim_edit(t, s, ce, keep ? keep : "", keep ? ind : 0, s + (keep ? ind : 0));
+            free(keep);
+            vim_insert_at(t, primary(t)->head);
+            return;
+        }
+        a = s; /* case changes on whole lines */
+        b = e;
+    }
+    if (op == 'y') {
+        vim_yank(d, a, b, false);
+        vim_set(t, a, false);
+    } else if (op == 'd') {
+        vim_yank(d, a, b, false);
+        vim_edit(t, a, b, "", 0, a);
+        vim_set(t, vim_clamp(d, a), false);
+    } else if (op == 'c') {
+        vim_yank(d, a, b, false);
+        vim_edit(t, a, b, "", 0, a);
+        vim_insert_at(t, a);
+    } else if (op == '~' || op == 'u' || op == 'U') {
+        char *s = doc_text(d, a, b - a);
+        if (!s)
+            return;
+        case_change(s, op);
+        vim_edit(t, a, b, s, b - a, vim_clamp(d, lines ? indent_end(d, la) : a));
+        free(s);
+    }
+}
+
+/* p / P: put the register after / before the cursor, count times. */
+static void vim_put(Tab *t, bool before, int count, size_t a, size_t b)
+{
+    Doc *d = tab_doc(t);
+    bool lines;
+    char *s = vim_reg_get(&lines);
+    if (!s)
+        return;
+    size_t n = strlen(s), total = n * (size_t)count;
+    char *rep = malloc(total + 2);
+    if (!rep) {
+        free(s);
+        return;
+    }
+    for (int k = 0; k < count; k++)
+        memcpy(rep + n * (size_t)k, s, n);
+    rep[total] = '\0';
+    free(s);
+    if (a != b) { /* visual mode: replace the selection */
+        bool sel_lines = V.mode == VM_VLINE;
+        if (sel_lines && !lines) { /* text into whole lines: keep a line break */
+            rep[total++] = '\n';
+            rep[total] = '\0';
+        } else if (!sel_lines && lines && total > 0) {
+            total--; /* lines into part of a line: drop the last break */
+        }
+        vim_edit(t, a, b, rep, total, a);
+        vim_set(t, vim_clamp(d, a), false);
+        free(rep);
+        return;
+    }
+    size_t pos = primary(t)->head, line = vline_of(d, pos);
+    if (lines) {
+        size_t at;
+        if (before) {
+            at = vls(d, line);
+            vim_edit(t, at, at, rep, total, at);
+        } else if (line + 1 < buf_line_count(&d->buf)) {
+            at = vls(d, line + 1);
+            vim_edit(t, at, at, rep, total, at);
+        } else { /* after the last line: it has no line break to put the text after */
+            size_t end = buf_len(&d->buf);
+            memmove(rep + 1, rep, total);
+            rep[0] = '\n';
+            vim_edit(t, end, end, rep, total, end); /* the text's own last break is dropped */
+            at = end + 1;
+        }
+        vim_set(t, indent_end(d, vline_of(d, at)), false);
+    } else {
+        size_t at = pos;
+        if (!before && pos < vle(d, line))
+            at = next_char(d, pos);
+        vim_edit(t, at, at, rep, total, at);
+        vim_set(t, total ? char_start(d, at + total - 1) : at, false);
+    }
+    free(rep);
+}
+
+/* J: joins count lines (at least two) with one space between them. */
+static void vim_join(Tab *t, size_t line, int count)
+{
+    Doc *d = tab_doc(t);
+    size_t cur = SIZE_MAX;
+    int joins = count > 2 ? count - 1 : 1;
+    for (int k = 0; k < joins && line + 1 < buf_line_count(&d->buf); k++) {
+        size_t e = vle(d, line), ns = indent_end(d, line + 1);
+        size_t te = e;
+        while (te > vls(d, line) && (vat(d, te - 1) == ' ' || vat(d, te - 1) == '\t'))
+            te--;
+        bool space = te > vls(d, line) && ns < vle(d, line + 1) && vat(d, ns) != ')';
+        vim_edit(t, te, ns, " ", space ? 1 : 0, te);
+        cur = te;
+    }
+    if (cur != SIZE_MAX)
+        vim_set(t, vim_clamp(d, cur), false);
+}
+
+/* r: replaces count characters with ch. */
+static bool vim_replace_chars(Tab *t, size_t pos, int count, int ch)
+{
+    Doc *d = tab_doc(t);
+    size_t e = vle(d, vline_of(d, pos)), q = pos;
+    for (int k = 0; k < count; k++) {
+        if (q >= e)
+            return false;
+        q = next_char(d, q);
+    }
+    if (ch == KEY_ENTER) {
+        vim_edit(t, pos, q, "\n", 1, pos + 1);
+        return true;
+    }
+    char enc[4];
+    int n = utf8_put((uint32_t)ch, enc);
+    char *rep = malloc((size_t)n * (size_t)count);
+    if (!rep)
+        return false;
+    for (int k = 0; k < count; k++)
+        memcpy(rep + (size_t)k * (size_t)n, enc, (size_t)n);
+    vim_edit(t, pos, q, rep, (size_t)n * (size_t)count, pos + (size_t)n * (size_t)(count - 1));
+    free(rep);
+    return true;
+}
+
+/* ---- modes ---- */
+
+static void vim_show_visual(Tab *t)
+{
+    Doc *d = tab_doc(t);
+    size_t a = V.vstart < V.vpos ? V.vstart : V.vpos, b = V.vstart < V.vpos ? V.vpos : V.vstart;
+    Cur *c = &t->curs[0];
+    t->ncurs = 1;
+    c->primary = true;
+    if (V.mode == VM_VLINE) {
+        size_t la = vline_of(d, a), lb = vline_of(d, b);
+        bool up = V.vpos < V.vstart;
+        size_t s = vls(d, la), e = vle(d, lb);
+        if (lb + 1 < buf_line_count(&d->buf))
+            e++;
+        c->anchor = up ? e : s;
+        c->head = up ? s : e;
+    } else {
+        bool up = V.vpos < V.vstart;
+        c->anchor = up ? next_char(d, b) : a;
+        c->head = up ? a : next_char(d, b);
+    }
+    c->goal = col_of(d, V.vpos);
+    t->follow = true;
+}
+
+static void vim_enter_visual(Tab *t, int mode, size_t start, size_t pos)
+{
+    V.mode = mode;
+    V.vtab = t;
+    V.vstart = start;
+    V.vpos = pos;
+    vim_show_visual(t);
+}
+
+static void vim_to_normal(Tab *t, size_t pos)
+{
+    V.mode = VM_NORMAL;
+    V.vtab = NULL;
+    if (t)
+        vim_set(t, vim_clamp(tab_doc(t), pos), false);
+}
+
+/* Esc in insert mode. */
+static void vim_escape(Tab *t)
+{
+    Doc *d = tab_doc(t);
+    Cur *c = primary(t);
+    ac_close();
+    if (V.dot_pending) { /* what was typed becomes part of the change . repeats */
+        free(V.dot_text);
+        V.dot_text = NULL;
+        if (V.ins_doc == d && c->head >= V.ins_start &&
+            buf_len(&d->buf) - V.ins_len0 == c->head - V.ins_start)
+            V.dot_text = doc_text(d, V.ins_start, c->head - V.ins_start);
+        V.dot_pending = false;
+    }
+    size_t p = c->head;
+    if (p > vls(d, vline_of(d, p)))
+        p = prev_char(d, p);
+    vim_to_normal(t, p);
+    if (!V.replaying) /* . keeps its whole repeat in one undo step */
+        vim_group_end();
+}
+
+/* ---- : commands ---- */
+
+static void vim_cmd_open(char type, const char *init)
+{
+    V.cmd = true;
+    V.cmdtype = type;
+    snprintf(V.cmdbuf, sizeof V.cmdbuf, "%s", init);
+    V.cmdlen = (int)strlen(V.cmdbuf);
+}
+
+/* :s/pat/rep/flags over lines la..lb (literal text; & in rep is the match). */
+static void vim_substitute(Tab *t, size_t la, size_t lb, const char *spec)
+{
+    Doc *d = tab_doc(t);
+    char delim = *spec;
+    if (!delim || isalnum((unsigned char)delim) || delim == ' ') {
+        snprintf(A.note, sizeof A.note, "Use :s/old/new/ (g: every match, i: any case)");
+        return;
+    }
+    char parts[2][256] = { "", "" };
+    const char *p = spec + 1;
+    for (int k = 0; k < 2; k++) {
+        size_t n = 0;
+        while (*p && *p != delim) {
+            if (*p == '\\' && p[1] == delim)
+                p++;
+            if (n + 1 < sizeof parts[k])
+                parts[k][n++] = *p;
+            p++;
+        }
+        parts[k][n] = '\0';
+        if (*p == delim)
+            p++;
+    }
+    bool global = strchr(p, 'g') != NULL, icase = strchr(p, 'i') != NULL;
+    const char *pat = parts[0][0] ? parts[0] : A.find.text;
+    size_t np = strlen(pat);
+    if (np == 0) {
+        snprintf(A.note, sizeof A.note, "No pattern");
+        return;
+    }
+    if (pat != A.find.text && np <= FIND_MAX) {
+        memcpy(A.find.text, pat, np + 1);
+        A.find.len = (int)np;
+    }
+    size_t s = vls(d, la), e = vle(d, lb);
+    char *text = doc_text(d, s, e - s);
+    if (!text)
+        return;
+    size_t tn = e - s, cap = tn + 64, on = 0;
+    char *out = malloc(cap);
+    int subs = 0, lines_changed = 0;
+    for (size_t i = 0; out && i <= tn;) {
+        size_t le = i;
+        while (le < tn && text[le] != '\n')
+            le++;
+        bool done = false, changed = false;
+        size_t j = i;
+        while (j < le) {
+            size_t at = !done && le - j >= np ? text_find(text, j, le - np, pat, np, icase) : SIZE_MAX;
+            size_t upto = at == SIZE_MAX ? le : at;
+            size_t need = on + (upto - j) + 2 * strlen(parts[1]) + np + 2;
+            if (need > cap) {
+                cap = need * 2;
+                char *o2 = realloc(out, cap);
+                if (!o2) {
+                    free(out);
+                    out = NULL;
+                    break;
+                }
+                out = o2;
+            }
+            memcpy(out + on, text + j, upto - j);
+            on += upto - j;
+            if (at == SIZE_MAX)
+                break;
+            for (const char *r = parts[1]; *r; r++) {
+                if (*r == '\\' && (r[1] == '&' || r[1] == '\\')) {
+                    out[on++] = *++r;
+                } else if (*r == '&') {
+                    memcpy(out + on, text + at, np);
+                    on += np;
+                } else {
+                    out[on++] = *r;
+                }
+            }
+            subs++;
+            changed = true;
+            j = at + np;
+            if (!global)
+                done = true;
+            if (np == 0)
+                break;
+        }
+        if (!out)
+            break;
+        if (changed) {
+            lines_changed++;
+        }
+        if (le < tn) {
+            if (on + 1 > cap) {
+                char *o2 = realloc(out, cap = cap * 2 + 1);
+                if (!o2) {
+                    free(out);
+                    out = NULL;
+                    break;
+                }
+                out = o2;
+            }
+            out[on++] = '\n';
+        }
+        i = le + 1;
+    }
+    free(text);
+    if (!out)
+        return;
+    if (subs == 0) {
+        snprintf(A.note, sizeof A.note, "Pattern not found: %.60s", pat);
+    } else {
+        vim_edit(t, s, e, out, on, s);
+        vim_set(t, vim_clamp(d, indent_end(d, la)), false);
+        snprintf(A.note, sizeof A.note, "%d substitution%s on %d line%s", subs, subs == 1 ? "" : "s",
+                 lines_changed, lines_changed == 1 ? "" : "s");
+    }
+    free(out);
+}
+
+/* One line number of a range: 12, ., $, '<, '> (empty: the current line). */
+static bool vim_range_part(Tab *t, const char **p, size_t *line)
+{
+    Doc *d = tab_doc(t);
+    size_t nlines = buf_line_count(&d->buf), cur = vline_of(d, primary(t)->head);
+    const char *s = *p;
+    if (isdigit((unsigned char)*s)) {
+        long v = strtol(s, (char **)&s, 10);
+        *line = v < 1 ? 0 : (size_t)v - 1 < nlines ? (size_t)v - 1 : nlines - 1;
+    } else if (*s == '.') {
+        *line = cur;
+        s++;
+    } else if (*s == '$') {
+        *line = nlines - 1;
+        s++;
+    } else if (s[0] == '\'' && (s[1] == '<' || s[1] == '>')) {
+        *line = s[1] == '<' ? V.vis_la : V.vis_lb;
+        s += 2;
+    } else {
+        *line = cur;
+        return false;
+    }
+    *p = s;
+    return true;
+}
+
+static void vim_close_tab(bool force)
+{
+    Pane *p = focused_pane();
+    if (!p || !p->ntabs)
+        return;
+    Doc *d = tab_doc(&p->tabs[p->active]);
+    if (force)
+        d->modified = false;
+    close_tab(A.focus, p->active);
+    int left = 0;
+    for (int i = 0; i < MAX_PANES; i++)
+        left += A.panes[i].ntabs;
+    if (left == 0) /* like vim: closing the last file quits */
+        A.quit = true;
+}
+
+static void vim_ex(Tab *t, const char *line)
+{
+    Doc *d = tab_doc(t);
+    while (*line == ' ' || *line == ':')
+        line++;
+    const char *p = line;
+    size_t la, lb;
+    bool ranged = false;
+    if (*p == '%') {
+        la = 0;
+        lb = buf_line_count(&d->buf) - 1;
+        p++;
+        ranged = true;
+    } else {
+        ranged = vim_range_part(t, &p, &la);
+        lb = la;
+        if (*p == ',') {
+            p++;
+            vim_range_part(t, &p, &lb);
+            ranged = true;
+        }
+        if (lb < la) {
+            size_t x = la;
+            la = lb;
+            lb = x;
+        }
+    }
+    while (*p == ' ')
+        p++;
+    char cmd[32];
+    size_t n = 0;
+    while (isalpha((unsigned char)p[n]) && n + 1 < sizeof cmd) {
+        cmd[n] = p[n];
+        n++;
+    }
+    cmd[n] = '\0';
+    const char *arg = p + n;
+    bool bang = *arg == '!';
+    if (bang)
+        arg++;
+    while (*arg == ' ')
+        arg++;
+
+    if (n == 0 && *arg == '\0' && ranged) { /* :12 goes to line 12 */
+        nav_record();
+        vim_set(t, indent_end(d, lb), false);
+    } else if (strcmp(cmd, "w") == 0 || strcmp(cmd, "write") == 0) {
+        if (*arg)
+            snprintf(A.note, sizeof A.note, "Use Save As (Ctrl+Shift+S) to save under another name");
+        else
+            save_doc(d);
+    } else if (strcmp(cmd, "wq") == 0 || strcmp(cmd, "x") == 0 || strcmp(cmd, "xit") == 0) {
+        if (!d->modified || save_doc(d))
+            vim_close_tab(false);
+    } else if (strcmp(cmd, "q") == 0 || strcmp(cmd, "quit") == 0) {
+        vim_close_tab(bang);
+    } else if (strcmp(cmd, "wa") == 0 || strcmp(cmd, "wall") == 0) {
+        cmd_save_all();
+    } else if (strcmp(cmd, "qa") == 0 || strcmp(cmd, "qall") == 0 || strcmp(cmd, "wqa") == 0 ||
+               strcmp(cmd, "xa") == 0) {
+        if (cmd[0] != 'q')
+            cmd_save_all();
+        if (bang) {
+            for (int i = 0; i < MAX_DOCS; i++)
+                if (A.docs[i])
+                    A.docs[i]->modified = false;
+        }
+        A.quit = true;
+    } else if (strcmp(cmd, "e") == 0 || strcmp(cmd, "edit") == 0) {
+        if (*arg) {
+            char *path = path_is_absolute(arg) ? dup_str(arg) : path_join(A.root, arg);
+            if (path)
+                open_path_in_pane(path);
+            free(path);
+        } else if (bang) {
+            cmd_reload();
+        }
+    } else if (strcmp(cmd, "s") == 0 || strcmp(cmd, "substitute") == 0) {
+        vim_substitute(t, la, lb, arg);
+    } else if (strcmp(cmd, "noh") == 0 || strcmp(cmd, "nohlsearch") == 0) {
+        A.find.open = false;
+    } else if (strcmp(cmd, "sp") == 0 || strcmp(cmd, "split") == 0) {
+        set_split(SPLIT_STACK);
+    } else if (strcmp(cmd, "vs") == 0 || strcmp(cmd, "vsplit") == 0) {
+        set_split(SPLIT_SIDE);
+    } else if (strcmp(cmd, "only") == 0) {
+        set_split(SPLIT_NONE);
+    } else if (strcmp(cmd, "bn") == 0 || strcmp(cmd, "bnext") == 0 || strcmp(cmd, "bp") == 0 ||
+               strcmp(cmd, "bprevious") == 0) {
+        Pane *pn = focused_pane();
+        if (pn && pn->ntabs)
+            pn->active = (pn->active + (cmd[1] == 'n' ? 1 : pn->ntabs - 1)) % pn->ntabs;
+    } else if (strcmp(cmd, "set") == 0) {
+        if (strcmp(arg, "nu") == 0 || strcmp(arg, "number") == 0)
+            A.line_numbers = true;
+        else if (strcmp(arg, "nonu") == 0 || strcmp(arg, "nonumber") == 0)
+            A.line_numbers = false;
+        else
+            snprintf(A.note, sizeof A.note, "Only :set nu and :set nonu are known");
+    } else if (strcmp(cmd, "make") == 0) {
+        cmd_build();
+    } else if (n == 0 && *arg == '\0') {
+        /* : and Enter: nothing */
+    } else {
+        snprintf(A.note, sizeof A.note, "Not a command: %.60s", line);
+    }
+}
+
+static void vim_cmd_run(Tab *t)
+{
+    V.cmd = false;
+    if (V.cmdtype == ':') {
+        vim_ex(t, V.cmdbuf);
+        return;
+    }
+    /* / and ?: plain text (smart case), like the find box */
+    if (V.cmdlen > 0) {
+        int n = V.cmdlen < FIND_MAX ? V.cmdlen : FIND_MAX;
+        memcpy(A.find.text, V.cmdbuf, (size_t)n);
+        A.find.text[n] = '\0';
+        A.find.len = n;
+    }
+    V.search_back = V.cmdtype == '?';
+    bool visual = V.mode == VM_VISUAL || V.mode == VM_VLINE;
+    size_t pos = visual ? V.vpos : primary(t)->head, at;
+    if (vim_search_from(t, pos, V.search_back, 1, &at)) {
+        nav_record();
+        if (visual) {
+            V.vpos = at;
+            vim_show_visual(t);
+        } else {
+            vim_set(t, at, false);
+        }
+    }
+}
+
+/* ---- normal and visual mode commands ---- */
+
+static int vim_normal(Tab *t)
+{
+    const int *k = V.keys;
+    int n = V.nkeys, i = 0, cnt;
+    Doc *d = tab_doc(t);
+    size_t pos = primary(t)->head, line = vline_of(d, pos), nlines = buf_line_count(&d->buf);
+    bool counted = vim_digits(k, n, &i, &cnt);
+    if (i >= n)
+        return VP_MORE;
+    int key = k[i++];
+
+    /* operators: d c y > < g~ gu gU */
+    char op = 0;
+    if (key == 'd' || key == 'c' || key == 'y' || key == '>' || key == '<')
+        op = (char)key;
+    else if (key == 'g') {
+        if (i >= n)
+            return VP_MORE;
+        if (k[i] == '~' || k[i] == 'u' || k[i] == 'U')
+            op = (char)k[i++];
+    }
+    if (op) {
+        int cnt2;
+        bool counted2 = vim_digits(k, n, &i, &cnt2);
+        if (i >= n)
+            return VP_MORE;
+        int total = cnt * cnt2;
+        bool any_count = counted || counted2;
+        int mk = k[i];
+        bool twice = mk == key && key != 'g';
+        if (key == 'g') { /* g~~ guu gUU, or g~g~ gugu gUgU */
+            if (mk == op) {
+                twice = true;
+            } else if (mk == 'g') {
+                if (i + 1 >= n)
+                    return VP_MORE;
+                if (k[i + 1] == op) {
+                    twice = true;
+                    i++;
+                }
+            }
+        }
+        if (twice) {
+            size_t last = line + (size_t)total - 1 < nlines ? line + (size_t)total - 1 : nlines - 1;
+            vim_apply(t, op, pos, vls(d, last), true, 1);
+            if (op == 'y' || op == '~' || op == 'u' || op == 'U')
+                vim_set(t, pos, true);
+            return VP_DONE;
+        }
+        if (mk == 'i' || mk == 'a') {
+            if (i + 1 >= n)
+                return VP_MORE;
+            size_t a, b;
+            bool lines;
+            if (!vim_object(d, pos, mk == 'a', k[i + 1], &a, &b, &lines))
+                return VP_BAD;
+            vim_apply(t, op, a, b, lines, 1);
+            return VP_DONE;
+        }
+        int mstart = i;
+        Motion m;
+        int r = vim_motion(t, k, n, &i, pos, total, any_count, &m);
+        if (r != VP_DONE)
+            return r;
+        int mkey = k[mstart];
+        if (op == 'c' && (mkey == 'w' || mkey == 'W') && vcls(vat(d, pos), mkey == 'W') != 0) {
+            /* cw changes to the end of the word, like ce */
+            bool big = mkey == 'W';
+            size_t q = pos;
+            for (int j = 0; j < total; j++) {
+                int c0 = vcls(vat(d, q), big);
+                bool at_end = vcls(vat(d, next_char(d, q)), big) != c0 || c0 == 0;
+                if (!(j == 0 && at_end))
+                    q = vim_e(d, q, big);
+            }
+            m.pos = q;
+            m.inclusive = true;
+        }
+        size_t a = pos < m.pos ? pos : m.pos, b = pos < m.pos ? m.pos : pos;
+        if (m.linewise) {
+            vim_apply(t, op, a, b, true, cnt);
+            return VP_DONE;
+        }
+        if (m.inclusive && b < buf_len(&d->buf))
+            b = next_char(d, b);
+        else if (!m.inclusive && b > a && b == vls(d, vline_of(d, b)) && vline_of(d, b) > vline_of(d, a))
+            b--; /* dw on a line's last word stops at its end */
+        vim_apply(t, op, a, b, false, cnt);
+        return VP_DONE;
+    }
+
+    size_t le = vle(d, line), ls = vls(d, line);
+    switch (key) {
+    case KEY_ESCAPE:
+    case VK_CTRL('['):
+        return VP_DONE;
+    case 'x':
+    case KEY_DELETE:
+    case 's': {
+        size_t q = pos;
+        for (int j = 0; j < cnt && q < le; j++)
+            q = next_char(d, q);
+        if (key == 's') {
+            vim_apply(t, 'c', pos, q, false, 1);
+        } else if (q > pos) {
+            vim_apply(t, 'd', pos, q, false, 1);
+        }
+        return VP_DONE;
+    }
+    case 'X': {
+        size_t q = pos;
+        for (int j = 0; j < cnt && q > ls; j++)
+            q = prev_char(d, q);
+        if (q < pos)
+            vim_apply(t, 'd', q, pos, false, 1);
+        return VP_DONE;
+    }
+    case 'D':
+    case 'C': {
+        size_t to = line + (size_t)cnt - 1 < nlines ? line + (size_t)cnt - 1 : nlines - 1;
+        vim_apply(t, key == 'D' ? 'd' : 'c', pos, vle(d, to), false, 1);
+        if (key == 'D')
+            vim_set(t, vim_clamp(d, pos), false);
+        return VP_DONE;
+    }
+    case 'S': {
+        size_t last = line + (size_t)cnt - 1 < nlines ? line + (size_t)cnt - 1 : nlines - 1;
+        vim_apply(t, 'c', pos, vls(d, last), true, 1);
+        return VP_DONE;
+    }
+    case 'Y': {
+        size_t last = line + (size_t)cnt - 1 < nlines ? line + (size_t)cnt - 1 : nlines - 1;
+        vim_apply(t, 'y', pos, vls(d, last), true, 1);
+        vim_set(t, pos, true);
+        return VP_DONE;
+    }
+    case 'p':
+    case 'P':
+        vim_put(t, key == 'P', cnt, 0, 0);
+        return VP_DONE;
+    case 'J':
+        vim_join(t, line, cnt);
+        return VP_DONE;
+    case '~': {
+        size_t q = pos;
+        for (int j = 0; j < cnt && q < le; j++)
+            q = next_char(d, q);
+        if (q > pos) {
+            vim_apply(t, '~', pos, q, false, 1);
+            vim_set(t, vim_clamp(d, q < le ? q : prev_char(d, le)), false);
+        }
+        return VP_DONE;
+    }
+    case 'r':
+        if (i >= n)
+            return VP_MORE;
+        if (k[i] == KEY_ESCAPE || (k[i] >= KEY_SPECIAL && k[i] != KEY_ENTER))
+            return VP_DONE;
+        vim_replace_chars(t, pos, cnt, k[i]);
+        return VP_DONE;
+    case 'i':
+        vim_insert_at(t, pos);
+        return VP_DONE;
+    case 'a':
+        vim_insert_at(t, pos < le ? next_char(d, pos) : pos);
+        return VP_DONE;
+    case 'I':
+        vim_insert_at(t, indent_end(d, line));
+        return VP_DONE;
+    case 'A':
+        vim_insert_at(t, le);
+        return VP_DONE;
+    case 'o':
+        vim_set(t, le, false);
+        apply_edits(t, EDIT_OTHER, enter_fn, NULL); /* the new line gets the indent */
+        vim_insert_at(t, primary(t)->head);
+        return VP_DONE;
+    case 'O': {
+        size_t ind = indent_end(d, line) - ls;
+        char *s = malloc(ind + 1);
+        if (!s)
+            return VP_DONE;
+        buf_copy(&d->buf, ls, ind, s);
+        s[ind] = '\n';
+        vim_edit(t, ls, ls, s, ind + 1, ls + ind);
+        free(s);
+        vim_insert_at(t, ls + ind);
+        return VP_DONE;
+    }
+    case 'v':
+        vim_enter_visual(t, VM_VISUAL, pos, pos);
+        return VP_DONE;
+    case 'V':
+        vim_enter_visual(t, VM_VLINE, pos, pos);
+        return VP_DONE;
+    case 'u':
+    case VK_CTRL('r'):
+        V.no_record = true;
+        for (int j = 0; j < cnt; j++)
+            undo_redo(t, key != 'u');
+        {
+            Cur *c = primary(t);
+            size_t at = cur_min(c);
+            vim_set(t, vim_clamp(d, at < buf_len(&d->buf) ? at : buf_len(&d->buf)), false);
+        }
+        return VP_DONE;
+    case '.':
+        V.no_record = true;
+        if (V.ndot > 0) {
+            int saved[VIM_KEYS];
+            int ns = V.ndot;
+            memcpy(saved, V.dot, sizeof saved);
+            V.replaying = true;
+            for (int j = 0; j < cnt; j++) {
+                memcpy(V.keys, saved, sizeof saved);
+                V.nkeys = ns;
+                vim_normal(t);
+                if (V.mode == VM_INSERT) {
+                    Cur *c = primary(t);
+                    if (V.dot_text && *V.dot_text) {
+                        size_t tl = strlen(V.dot_text);
+                        vim_edit(t, c->head, c->head, V.dot_text, tl, c->head + tl);
+                    }
+                    bool pending = V.dot_pending;
+                    V.dot_pending = false;
+                    vim_escape(t);
+                    V.dot_pending = pending;
+                }
+            }
+            V.replaying = false;
+            V.nkeys = 0;
+        }
+        return VP_DONE;
+    case ':':
+        V.from_visual = false;
+        vim_cmd_open(':', "");
+        if (counted) {
+            size_t last = line + (size_t)cnt - 1 < nlines ? line + (size_t)cnt - 1 : nlines - 1;
+            snprintf(V.cmdbuf, sizeof V.cmdbuf, ".,%zu", last + 1);
+            V.cmdlen = (int)strlen(V.cmdbuf);
+        }
+        return VP_DONE;
+    case '/':
+    case '?':
+        vim_cmd_open((char)key, "");
+        return VP_DONE;
+    case 'z': {
+        if (i >= n)
+            return VP_MORE;
+        Pane *p = focused_pane();
+        int rows = p ? p->body_h : 20;
+        int z = k[i];
+        if (z == 'z' || z == '.')
+            t->top = line > (size_t)(rows / 2) ? line - (size_t)(rows / 2) : 0;
+        else if (z == 't' || z == KEY_ENTER)
+            t->top = line;
+        else if (z == 'b' || z == '-')
+            t->top = line + 1 > (size_t)rows ? line + 1 - (size_t)rows : 0;
+        return VP_DONE;
+    }
+    case 'Z':
+        if (i >= n)
+            return VP_MORE;
+        if (k[i] == 'Z') {
+            if (!d->modified || save_doc(d))
+                vim_close_tab(false);
+        } else if (k[i] == 'Q') {
+            vim_close_tab(true);
+        }
+        return VP_DONE;
+    case VK_CTRL('e'):
+    case VK_CTRL('y'): {
+        for (int j = 0; j < cnt; j++) {
+            if (key == VK_CTRL('e') && t->top + 1 < nlines)
+                t->top++;
+            else if (key == VK_CTRL('y') && t->top > 0)
+                t->top--;
+        }
+        Pane *p = focused_pane(); /* keep the cursor on the screen */
+        size_t rows = p ? (size_t)p->body_h : 20;
+        if (line < t->top)
+            vim_set(t, pos_at_col(d, t->top, primary(t)->goal), true);
+        else if (line >= t->top + rows)
+            vim_set(t, pos_at_col(d, t->top + rows - 1, primary(t)->goal), true);
+        return VP_DONE;
+    }
+    case 'g':
+        if (i >= n)
+            return VP_MORE;
+        if (k[i] == 't' || k[i] == 'T') { /* next / previous tab */
+            Pane *p = focused_pane();
+            if (p && p->ntabs)
+                p->active = (p->active + (k[i] == 't' ? 1 : p->ntabs - 1)) % p->ntabs;
+            return VP_DONE;
+        }
+        break;
+    default:
+        break;
+    }
+
+    /* a motion */
+    i = 0;
+    vim_digits(k, n, &i, &cnt);
+    Motion m;
+    int r = vim_motion(t, k, n, &i, pos, cnt, counted, &m);
+    if (r != VP_DONE)
+        return r;
+    if (key == 'G' || key == 'g' || key == 'n' || key == 'N' || key == '*' || key == '#' || key == '%' ||
+        key == 'H' || key == 'L' || key == 'M' || key == '{' || key == '}')
+        if (vline_of(d, m.pos) != line)
+            nav_record();
+    vim_set(t, vim_clamp(d, m.pos), m.keep_goal);
+    if (m.end_goal)
+        primary(t)->goal = VIM_BIG;
+    return VP_DONE;
+}
+
+static int vim_visual(Tab *t)
+{
+    const int *k = V.keys;
+    int n = V.nkeys, i = 0, cnt;
+    Doc *d = tab_doc(t);
+    bool counted = vim_digits(k, n, &i, &cnt);
+    if (i >= n)
+        return VP_MORE;
+    int key = k[i++];
+    size_t a = V.vstart < V.vpos ? V.vstart : V.vpos, b = V.vstart < V.vpos ? V.vpos : V.vstart;
+    bool lines = V.mode == VM_VLINE;
+    size_t ea = lines ? vls(d, vline_of(d, a)) : a; /* the selected text: [ea, eb) */
+    size_t eb = lines ? vle(d, vline_of(d, b)) : next_char(d, b);
+    if (eb > buf_len(&d->buf))
+        eb = buf_len(&d->buf);
+    V.no_record = true;
+
+    switch (key) {
+    case KEY_ESCAPE:
+    case VK_CTRL('['):
+        vim_to_normal(t, V.vpos);
+        return VP_DONE;
+    case 'v':
+    case 'V':
+        if ((key == 'v') == (V.mode == VM_VISUAL)) {
+            vim_to_normal(t, V.vpos);
+        } else {
+            V.mode = key == 'v' ? VM_VISUAL : VM_VLINE;
+            vim_show_visual(t);
+        }
+        return VP_DONE;
+    case 'o':
+    case 'O': {
+        size_t x = V.vstart;
+        V.vstart = V.vpos;
+        V.vpos = x;
+        vim_show_visual(t);
+        return VP_DONE;
+    }
+    case 'd':
+    case 'x':
+    case KEY_DELETE:
+    case 'c':
+    case 's':
+    case 'y':
+    case '~':
+    case 'u':
+    case 'U': {
+        char op = key == 'x' || key == KEY_DELETE ? 'd' : key == 's' ? 'c' : (char)key;
+        V.mode = VM_NORMAL;
+        V.vtab = NULL;
+        vim_apply(t, op, lines ? a : ea, lines ? b : eb, lines, 1);
+        if (op == 'y' || op == '~' || op == 'u' || op == 'U')
+            vim_set(t, vim_clamp(d, lines && op == 'y' ? vls(d, vline_of(d, a)) : a), false);
+        return VP_DONE;
+    }
+    case 'D':
+    case 'X':
+    case 'C':
+    case 'S':
+    case 'R':
+    case 'Y':
+        V.mode = VM_NORMAL;
+        V.vtab = NULL;
+        vim_apply(t, key == 'Y' ? 'y' : key == 'D' || key == 'X' ? 'd' : 'c', a, b, true, 1);
+        return VP_DONE;
+    case '>':
+    case '<':
+        V.mode = VM_NORMAL;
+        V.vtab = NULL;
+        vim_shift(t, vline_of(d, a), vline_of(d, b), key == '<', cnt);
+        return VP_DONE;
+    case 'J': {
+        size_t la = vline_of(d, a), lb = vline_of(d, b);
+        V.mode = VM_NORMAL;
+        V.vtab = NULL;
+        vim_join(t, la, (int)(lb - la + 1));
+        return VP_DONE;
+    }
+    case 'p':
+    case 'P':
+        vim_put(t, false, 1, ea, eb > ea ? eb + (lines && eb < buf_len(&d->buf) ? 1 : 0) : ea);
+        V.mode = VM_NORMAL;
+        V.vtab = NULL;
+        return VP_DONE;
+    case 'r': {
+        if (i >= n)
+            return VP_MORE;
+        if (k[i] >= KEY_SPECIAL)
+            return VP_DONE;
+        char enc[4];
+        int en = utf8_put((uint32_t)k[i], enc);
+        size_t cap = (eb - ea) * (size_t)en + 1, on = 0;
+        char *out = malloc(cap);
+        for (size_t q = ea; out && q < eb; q = next_char(d, q)) {
+            if (vat(d, q) == '\n') {
+                out[on++] = '\n';
+                continue;
+            }
+            memcpy(out + on, enc, (size_t)en);
+            on += (size_t)en;
+        }
+        if (out)
+            vim_edit(t, ea, eb, out, on, ea);
+        free(out);
+        vim_to_normal(t, ea);
+        return VP_DONE;
+    }
+    case ':':
+        V.vis_la = vline_of(d, a);
+        V.vis_lb = vline_of(d, b);
+        V.from_visual = true;
+        vim_to_normal(t, V.vpos);
+        vim_cmd_open(':', "'<,'>");
+        return VP_DONE;
+    case '/':
+    case '?':
+        vim_cmd_open((char)key, "");
+        return VP_DONE;
+    case 'i':
+    case 'a': {
+        if (i >= n)
+            return VP_MORE;
+        size_t oa, ob;
+        bool ol;
+        if (!vim_object(d, V.vpos, key == 'a', k[i], &oa, &ob, &ol))
+            return VP_DONE;
+        if (ol)
+            V.mode = VM_VLINE;
+        V.vstart = oa;
+        V.vpos = ob > oa ? prev_char(d, ob) : oa;
+        vim_show_visual(t);
+        return VP_DONE;
+    }
+    default:
+        break;
+    }
+    i = 0;
+    vim_digits(k, n, &i, &cnt);
+    Motion m;
+    int r = vim_motion(t, k, n, &i, V.vpos, cnt, counted, &m);
+    if (r == VP_BAD)
+        return VP_DONE; /* stay in visual mode */
+    if (r != VP_DONE)
+        return r;
+    V.vpos = m.pos;
+    if (V.vpos >= buf_len(&d->buf) && V.vpos > 0)
+        V.vpos = vim_clamp(d, V.vpos);
+    vim_show_visual(t);
+    primary(t)->goal = m.end_goal ? VIM_BIG : m.keep_goal ? primary(t)->goal : col_of(d, V.vpos);
+    return VP_DONE;
+}
+
+/* One token of a normal or visual mode command. */
+static void vim_feed(Tab *t, int key)
+{
+    Doc *d = tab_doc(t);
+    if ((V.mode == VM_VISUAL || V.mode == VM_VLINE) && V.vtab != t)
+        V.mode = VM_NORMAL;
+    if (V.mode == VM_NORMAL) {
+        Cur *c = primary(t);
+        if (!cur_empty(c)) { /* selected with the mouse, Ctrl+A...: that's visual mode */
+            size_t head = c->head > c->anchor ? prev_char(d, c->head) : c->head;
+            vim_enter_visual(t, VM_VISUAL, c->anchor > c->head ? prev_char(d, c->anchor) : c->anchor, head);
+        } else if (t->ncurs > 1 || c->head != vim_clamp(d, c->head)) {
+            vim_set(t, vim_clamp(d, c->head), true);
+        }
+    }
+    if (V.nkeys >= VIM_KEYS) {
+        V.nkeys = 0;
+        return;
+    }
+    V.keys[V.nkeys++] = key;
+
+    bool visual = V.mode == VM_VISUAL || V.mode == VM_VLINE;
+    unsigned version = d->version;
+    V.no_record = false;
+    doc_group(d, true);
+    V.group_doc = d;
+    int r = visual ? vim_visual(t) : vim_normal(t);
+    if (r == VP_MORE)
+        return;
+    t = focused_tab(); /* :q may have closed it */
+    if (r == VP_DONE && !visual && !V.no_record && t && tab_doc(t) == d &&
+        (d->version != version || V.mode == VM_INSERT)) {
+        memcpy(V.dot, V.keys, sizeof V.dot);
+        V.ndot = V.nkeys;
+        free(V.dot_text);
+        V.dot_text = NULL;
+        V.dot_pending = V.mode == VM_INSERT;
+    }
+    V.nkeys = 0;
+    if (V.mode != VM_INSERT)
+        vim_group_end();
+}
+
+/* The pending command and the mode, for the pane's bottom border. */
+static void vim_label(char *buf, size_t cap)
+{
+    static const char *names[] = { "NORMAL", "INSERT", "VISUAL", "V-LINE" };
+    size_t n = (size_t)snprintf(buf, cap, "%s", names[V.mode]);
+    if (V.nkeys > 0 && n + 2 < cap) {
+        buf[n++] = ' ';
+        for (int i = 0; i < V.nkeys && n + 2 < cap; i++)
+            buf[n++] = V.keys[i] < 0x80 && V.keys[i] >= 0x20 ? (char)V.keys[i] : '?';
+        buf[n] = '\0';
+    }
+}
+
+/* The : / ? line being typed (for drawing), or NULL. */
+static const char *vim_cmdline(void)
+{
+    static char buf[260];
+    if (!V.on || !V.cmd)
+        return NULL;
+    snprintf(buf, sizeof buf, "%c%s", V.cmdtype, V.cmdbuf);
+    return buf;
+}
+
+/* EV_KEY: true if vim used the key. */
+static bool vim_key(int key, unsigned mods)
+{
+    Tab *t = focused_tab();
+    bool ctrl = mods & MOD_CTRL, alt = mods & MOD_ALT;
+    bool esc = key == KEY_ESCAPE || (ctrl && !alt && key == '[');
+
+    if (V.cmd) {
+        if (esc) {
+            V.cmd = false;
+        } else if (key == KEY_ENTER) {
+            vim_cmd_run(t);
+        } else if (key == KEY_BACKSPACE) {
+            if (V.cmdlen == 0)
+                V.cmd = false;
+            else {
+                do
+                    V.cmdlen--;
+                while (V.cmdlen > 0 && ((unsigned char)V.cmdbuf[V.cmdlen] & 0xC0) == 0x80);
+                V.cmdbuf[V.cmdlen] = '\0';
+            }
+        } else if (ctrl && key == 'v') {
+            char *clip = plat_get_clipboard();
+            for (char *c = clip; c && *c && *c != '\n' && *c != '\r' && V.cmdlen + 1 < (int)sizeof V.cmdbuf; c++)
+                V.cmdbuf[V.cmdlen++] = *c;
+            V.cmdbuf[V.cmdlen] = '\0';
+            free(clip);
+        }
+        return true; /* the line takes every key */
+    }
+    if (V.mode == VM_INSERT) {
+        if (!esc)
+            return false;
+        if (AC.open) /* first Esc: the completion list... */
+            ac_close();
+        if (SG.shown) { /* ...and the parameter hint go with it */
+            sig_hide();
+            SG.shown = false;
+        }
+        vim_escape(t);
+        return true;
+    }
+
+    /* normal and visual mode */
+    if (esc) {
+        if (V.nkeys > 0) {
+            V.nkeys = 0;
+            return true;
+        }
+        if (A.find.open && A.find.pane == A.focus) {
+            A.find.open = false;
+            return true;
+        }
+        vim_feed(t, KEY_ESCAPE);
+        return true;
+    }
+    if (ctrl && !alt) {
+        switch (key) {
+        case 'r': case 'd': case 'u': case 'e': case 'y':
+            vim_feed(t, VK_CTRL(key));
+            return true;
+        default:
+            V.nkeys = 0;
+            return false; /* Ctrl+S, Ctrl+P...: cedit's */
+        }
+    }
+    if (alt)
+        return false;
+    switch (key) {
+    case KEY_LEFT: case KEY_RIGHT: case KEY_UP: case KEY_DOWN: case KEY_HOME: case KEY_END:
+    case KEY_PAGE_UP: case KEY_PAGE_DOWN: case KEY_ENTER: case KEY_BACKSPACE: case KEY_DELETE:
+        vim_feed(t, key);
+        return true;
+    case KEY_TAB:
+    case KEY_INSERT:
+        return true;
+    default:
+        break;
+    }
+    if (key >= KEY_SPECIAL) /* F keys */
+        return false;
+    return true; /* a character: it comes again as text */
+}
+
+/* EV_TEXT: true if vim used the text (everything but typing in insert mode). */
+static bool vim_text(const char *s)
+{
+    Tab *t = focused_tab();
+    if (V.cmd) {
+        size_t n = strlen(s);
+        if ((size_t)V.cmdlen + n < sizeof V.cmdbuf) {
+            memcpy(V.cmdbuf + V.cmdlen, s, n + 1);
+            V.cmdlen += (int)n;
+        }
+        return true;
+    }
+    if (V.mode == VM_INSERT)
+        return false;
+    const char *end = s + strlen(s);
+    while (s < end) {
+        uint32_t cp = utf8_next(&s, end);
+        if (!t || t != focused_tab() || V.cmd)
+            break; /* the command closed the tab or opened the : line */
+        vim_feed(t, (int)cp);
+    }
+    return true;
+}
+
+/* After a mouse click: a click ends visual mode; a drag selection becomes it at the next key. */
+static void vim_after_click(void)
+{
+    if (!V.on)
+        return;
+    V.nkeys = 0;
+    V.cmd = false;
+    Tab *t = focused_tab();
+    if (V.mode == VM_VISUAL || V.mode == VM_VLINE)
+        V.mode = VM_NORMAL;
+    if (t && V.mode == VM_NORMAL && cur_empty(primary(t)))
+        vim_set(t, vim_clamp(tab_doc(t), primary(t)->head), true);
+}
+
+static void vim_enable(bool on)
+{
+    if (V.on == on)
+        return;
+    V.on = on;
+    V.mode = VM_NORMAL;
+    V.nkeys = 0;
+    V.cmd = false;
+    vim_group_end();
+    Tab *t = focused_tab();
+    if (on && t)
+        vim_set(t, vim_clamp(tab_doc(t), primary(t)->head), true);
+}
+
+static bool vim_enabled(void)
+{
+    return V.on;
+}
+
+static void cmd_vim(void)
+{
+    vim_enable(!V.on);
+    snprintf(A.note, sizeof A.note, V.on ? "Vim keys on: Esc normal, i insert, :w :q" : "Vim keys off");
+}
+
 static const Command *commands(int *n)
 {
     static const Command list[] = {
@@ -6010,7 +8010,7 @@ static const Command *commands(int *n)
         { "View: Theme Dark (black)",        "Ctrl+T",         cmd_theme_dark },
         { "View: Toggle Line Numbers",       "Ctrl+Shift+L",   cmd_line_numbers },
         { "View: Toggle Explorer",           "Ctrl+B",         cmd_toggle_explorer },
-        { "View: Toggle Output Panel",       "Ctrl+J",         cmd_toggle_output },
+        { "View: Toggle Output Panel",       "Ctrl+J, Ctrl+`", cmd_toggle_output },
         { "View: Focus Explorer / Editor",   "Ctrl+E",         cmd_focus_explorer },
         { "View: Split Side by Side",        "Ctrl+\\",        cmd_split_side },
         { "View: Split Stacked",             "Ctrl+\\",        cmd_split_stack },
@@ -6020,6 +8020,7 @@ static const Command *commands(int *n)
         { "View: Default Font Size",         "Ctrl+0",         cmd_font_default },
         { "View: Fullscreen",                "Alt+Enter",      cmd_fullscreen },
         { "View: Toggle CRT Effect",         "",               cmd_crt },
+        { "Edit: Toggle Vim Mode",           "",               cmd_vim },
     };
     *n = (int)(sizeof list / sizeof list[0]);
     return list;
@@ -6142,6 +8143,7 @@ static bool handle_global_key(int key, unsigned mods)
     case 'g':
         cmd_goto_line();
         return true;
+    case '`': /* Ctrl+` (or Ctrl+~), as in VS Code */
     case 'j':
         out_toggle();
         return true;
@@ -6787,6 +8789,8 @@ bool app_handle(const Event *ev)
                     dlg_key(ev->key, ev->mods);
                 break;
             }
+            if (vim_active() && vim_key(ev->key, ev->mods))
+                break;
             if (A.focus >= 0 && !O.focused && ac_key(ev->key, ev->mods))
                 break;
             if (!handle_global_key(ev->key, ev->mods)) {
@@ -6821,6 +8825,8 @@ bool app_handle(const Event *ev)
             dlg_type(ev->text);
             break;
         }
+        if (vim_active() && vim_text(ev->text))
+            break;
         if (O.focused)
             break; /* the output panel takes no typing */
         if (A.focus >= 0 && A.find.open && A.find.focused && A.find.pane == A.focus) {
@@ -6861,6 +8867,7 @@ bool app_handle(const Event *ev)
             break;
         }
         handle_click(ev);
+        vim_after_click();
         break;
     case EV_MOUSE_UP:
         if (ev->button == MOUSE_LEFT)

@@ -26,6 +26,8 @@ keys you already know (Ctrl+S, Ctrl+C, Ctrl+Z…), and runs on Windows, Linux an
   after `return`/`pass`/`break`, `else:`/`elif`/`except`/`finally` line up with their block
   when you type the colon, keyword completion; F9 checks the syntax, Ctrl+F9 runs the file,
   and F8 walks the traceback.
+- **Vim keys**, if you want them (off by default; F1 > *Toggle Vim Mode* or `vim_mode=1`).
+  See [Vim mode](#vim-mode).
 - **Command palette** (Ctrl+Shift+P or F1) with every command, **quick open** (Ctrl+P),
   Go to Line, Save As, Replace, and new/rename/delete in the explorer, in Turbo-style
   dialogs with drop shadows.
@@ -115,7 +117,7 @@ You can also drop files onto the window.
 | Ctrl+Shift+D / Ctrl+Shift+K | Duplicate lines / delete lines |
 | F9 / Ctrl+F9 | Build / build and run (press again to stop) |
 | F8 / Shift+F8 | Next / previous error |
-| Ctrl+J | Output panel: go to it, press again to hide it |
+| Ctrl+J or Ctrl+` | Output panel: go to it, press again to hide it |
 | Ctrl+D | Select word, then add the next occurrence as a new cursor |
 | Ctrl+Alt+Up / Down, Alt+click | Add a cursor |
 | Esc | Close find / back to one cursor / clear selection |
@@ -163,6 +165,30 @@ through the system shell, so `&&` and pipes work.
 
 The program's output shows in the panel. It can't read keyboard input there (`scanf` gets
 end-of-file; Python's `input()` too), so run interactive programs from a terminal.
+
+## Vim mode
+
+Off by default. Turn it on with F1 > **Edit: Toggle Vim Mode**, or `vim_mode=1` in the
+settings. The pane's bottom border shows the mode (NORMAL, INSERT, VISUAL, V-LINE) and
+the keys of a command being typed.
+
+- **Modes**: `i a I A o O` (with auto-indent), `v V`, Esc or Ctrl+[ back to normal.
+- **Motions**, with counts: `h j k l w b e ge W B E 0 ^ $ g_ gg G { } % f t F T ; , H M L`,
+  Enter, `+ -`, Ctrl+D / Ctrl+U, Ctrl+E / Ctrl+Y.
+- **Operators** with any motion or text object: `d c y > < g~ gu gU`, doubled for lines
+  (`dd`, `cc`, `>>`...). Text objects: `iw aw iW aW i" a" i' a' i( a( i[ i{ i< ip ap`
+  (`b` and `B` too).
+- **Edits**: `x X s S D C Y p P J r ~ u` Ctrl+R, and `.` repeats the last change (with
+  what you typed after it). A change plus its typing is one undo step.
+- **Search**: `/ ? n N * #` (plain text, smart case, wraps around).
+- **Commands**: `:w :q :q! :wq :x ZZ ZQ :wa :qa :e file :e! :123 :s/old/new/g` (plain
+  text; with `%`, `'<,'>` or a line range) `:sp :vs :only :bn :bp gt gT :set nu :make`.
+- Yanks go to the system clipboard too, and `p` pastes what another program copied.
+- In normal mode cedit's Ctrl shortcuts still work (Ctrl+S, Ctrl+P, F1...), except
+  Ctrl+R, D, U, E and Y, which are vim's. Insert mode is cedit's own editing, completion
+  included.
+
+Not there: regular expressions, named registers, marks, macros, `:g`, block visual mode.
 
 ## Settings
 

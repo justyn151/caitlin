@@ -283,7 +283,7 @@ CRT effect (scanlines/glow), off by default: done in M8.
 | F9 | Build (saves all files first); while something runs: stop | ✓ |
 | Ctrl+F9 | Build, then run the program if the build worked | ✓ |
 | F8 / Shift+F8 | Next / previous error or warning: opens the file at the line and column | ✓ |
-| Ctrl+J | Output panel: show and focus; in the panel, hide it | ✓ |
+| Ctrl+J, Ctrl+` | Output panel: show and focus; in the panel, hide it | ✓ |
 | Output panel: arrows, Enter, Esc, Ctrl+C | Move / jump to the error / back to the editor / copy the line | ✓ |
 
 Mouse: click focuses a pane/explorer and places the cursor, drag selects, Shift+click extends,
@@ -353,6 +353,13 @@ blinking at 530 ms while the window has focus, steady when it doesn't.
       and closing brackets line up as they are typed, keyword completion, F9 = py_compile,
       Ctrl+F9 = `python -u`, traceback lines parsed for F8. Font XGA 12×23 added (sizes 23,
       69, 92; steps now 8–25%). Shift+wheel / horizontal wheel scrolls sideways.
+
+- [x] **M11 — Vim keys (optional)**: `vim_mode` setting / palette toggle. Normal, insert,
+      visual, visual line; counts, operators d c y > < g~ gu gU with motions and text
+      objects, unnamed register shared with the clipboard, `.` repeat (keys + typed text),
+      one undo step per change (`doc_group`), / ? n N * #, : commands (w q wq x wa qa e s
+      sp vs bn bp set nu make, line ranges). Mode in the bottom border, block cursor in
+      normal mode, the : line in the border. Ctrl+` toggles the output panel (VS Code).
 
 **Next ideas**: word wrap, Unicode wide characters, highlighting for Makefiles/shell/INI/
 Markdown, bookmarks (Turbo-style), a whitespace-visible toggle, project-wide replace, go to

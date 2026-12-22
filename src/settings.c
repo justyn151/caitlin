@@ -29,7 +29,7 @@ void settings_load(Settings *s)
     memset(s, 0, sizeof *s);
     s->line_numbers = -1;
     s->autocomplete = s->cursor_blink = s->restore_session = s->crt = -1;
-    s->trim_whitespace = s->final_newline = -1;
+    s->trim_whitespace = s->final_newline = s->vim = -1;
 
     char *path = config_file("settings.ini");
     char *text = NULL;
@@ -73,6 +73,7 @@ void settings_load(Settings *s)
         else if (strcmp(key, "crt_effect") == 0) s->crt = iv ? 1 : 0;
         else if (strcmp(key, "trim_trailing_whitespace") == 0) s->trim_whitespace = iv ? 1 : 0;
         else if (strcmp(key, "final_newline") == 0) s->final_newline = iv ? 1 : 0;
+        else if (strcmp(key, "vim_mode") == 0) s->vim = iv ? 1 : 0;
     }
     if (have == 15) {
         s->has_window = true;
@@ -119,6 +120,10 @@ void settings_save(const Settings *s)
         "# When saving: 1 = make sure the file ends with a line break, 0 = leave it.\n"
         "final_newline=%d\n"
         "\n"
+        "# Vim keys: 1 = on (Esc for normal mode, i to type, : for commands), 0 = off.\n"
+        "# F1 > \"Toggle Vim Mode\" switches too.\n"
+        "vim_mode=%d\n"
+        "\n"
         "# CRT effect: scanlines and a soft glow, like an old monitor. 1 = on, 0 = off.\n"
         "crt_effect=%d\n"
         "\n"
@@ -135,7 +140,8 @@ void settings_save(const Settings *s)
         "window_x=%d\nwindow_y=%d\nwindow_w=%d\nwindow_h=%d\nwindow_maximized=%d\n",
         s->theme[0] ? s->theme : "Classic", s->font_height, s->line_numbers > 0 ? 1 : 0,
         s->tab_width > 0 ? s->tab_width : 4, s->autocomplete != 0 ? 1 : 0,
-        s->trim_whitespace != 0 ? 1 : 0, s->final_newline != 0 ? 1 : 0, s->crt > 0 ? 1 : 0,
+        s->trim_whitespace != 0 ? 1 : 0, s->final_newline != 0 ? 1 : 0, s->vim > 0 ? 1 : 0,
+        s->crt > 0 ? 1 : 0,
         s->cursor_blink != 0 ? 1 : 0,
         s->restore_session != 0 ? 1 : 0, s->sidebar_w,
         s->window.x, s->window.y, s->window.w, s->window.h, s->window.maximized ? 1 : 0);

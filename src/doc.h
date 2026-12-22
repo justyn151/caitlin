@@ -38,6 +38,7 @@ typedef struct {
     int kind;
     uint64_t time;
     unsigned id;
+    unsigned group;         /* nonzero: undone and redone together with its neighbors */
 } UndoTxn;
 
 typedef struct Doc {
@@ -58,6 +59,7 @@ typedef struct Doc {
     int nundo, undo_cap, nredo, redo_cap;
     bool in_txn;
     unsigned next_id, saved_id;
+    unsigned group;     /* doc_group: the group new steps join (0 = none) */
 
     SynState *syn;      /* syn[i] = highlighter state at the start of line i */
     size_t syn_cap, syn_valid;
@@ -85,6 +87,11 @@ void doc_end(Doc *d, const Sel *sels, int nsels);
  * (owned by the document, valid until the next edit). */
 bool doc_undo(Doc *d, const Sel **sels, int *nsels);
 bool doc_redo(Doc *d, const Sel **sels, int *nsels);
+
+/* Between doc_group(d, true) and doc_group(d, false), every step joins one group
+ * that a single undo or redo takes back or redoes whole (a vim change: `ciw`, then
+ * the typing). */
+void doc_group(Doc *d, bool on);
 
 /* Copies [pos, pos+n) into a new NUL-terminated string (free it). */
 /* Points the document at another file (Save As, rename). */
