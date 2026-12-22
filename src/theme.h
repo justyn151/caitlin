@@ -37,9 +37,23 @@ typedef struct {
 
     /* lines changed since the last git commit, in the pane's left border */
     uint32_t added, changed, deleted;
+
+    /* The windowed look: panels are gray and raised with thin 3D lines, titles are bars,
+     * and list_bg, tip_* and bar_* below are used. false: box-drawing frames. */
+    bool windowed;
+    uint32_t face, light, shadow, dark;     /* the panel's gray and its 3D lines */
+    uint32_t desktop;                       /* between the panels */
+    uint32_t title_bg, title_fg, title_dim; /* focused title bar; dim: the tabs behind */
+    uint32_t title_off_bg, title_off_fg;    /* the other title bars */
+    uint32_t list_bg;                       /* lists in dialogs */
+    uint32_t tip_bg, tip_fg;                /* parameter hints */
 } Theme;
 
 extern const Theme theme_classic;
 extern const Theme theme_dark;
+extern const Theme theme_visual;
+
+#define THEME_COUNT 3
+extern const Theme *const themes[THEME_COUNT];
 
 #endif

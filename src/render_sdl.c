@@ -361,13 +361,84 @@ static void add_quad(const Atlas *a, float x, float y, float w, float h, int slo
     g_nindex += 6;
 }
 
+static void add_line(const Atlas *a, int x, int y, int w, int h, uint32_t rgb)
+{
+    add_quad(a, (float)x, (float)y, (float)w, (float)h, SLOT_SOLID, rgb);
+}
+
+/* A strip along one side of a cell: from `off` to `off + n` pixels in from that side.
+ * side: 0 left, 1 top, 2 right, 3 bottom. */
+static void add_strip(const Atlas *a, int px, int py, int cw, int ch, int side, int off, int n,
+                      uint32_t rgb)
+{
+    switch (side) {
+    case 0: add_line(a, px + off, py, n, ch, rgb); break;
+    case 1: add_line(a, px, py + off, cw, n, rgb); break;
+    case 2: add_line(a, px + cw - off - n, py, n, ch, rgb); break;
+    default: add_line(a, px, py + ch - off - n, cw, n, rgb); break;
+    }
+}
+
+#define EDGE_QUADS 24 /* the most add_edges and add_box draw for a cell */
+
+/* The 3D lines of a cell, t pixels thick. Light ones first: where they meet a dark one at
+ * a corner, the dark one wins, like in Windows 95. */
+static void add_edges(const Atlas *a, const Screen *s, const Cell *c, int px, int py, int cw,
+                      int ch, int t)
+{
+    for (int pass = 0; pass < 4; pass++)
+        for (int side = 0; side < 4; side++) {
+            int e = (c->edges >> (side * 4)) & 15, kind = e & 3;
+            int off = e & EDGE_GAP ? t : 0;
+            if (pass == 0 && kind == EDGE_LIGHT)
+                add_strip(a, px, py, cw, ch, side, off, t, s->edge_light);
+            else if (pass == 1 && (kind == EDGE_THIN || (kind == EDGE_DARK && !(e & EDGE_SLIM))))
+                add_strip(a, px, py, cw, ch, side, kind == EDGE_DARK ? off + t : off, t, s->edge_shadow);
+            else if (pass == 2 && kind == EDGE_DARK)
+                add_strip(a, px, py, cw, ch, side, off, t, s->edge_dark);
+            else if (pass == 3 && (e & EDGE_GAP))
+                add_strip(a, px, py, cw, ch, side, 0, t, s->edge_gap);
+        }
+    if (c->detail & CORNER_BR) {
+        add_line(a, px + cw - 2 * t, py + ch - t, t, t, s->edge_shadow);
+        add_line(a, px + cw - t, py + ch - t, t, t, s->edge_dark);
+    }
+    if (c->detail & CORNER_BL)
+        add_line(a, px, py + ch - t, t, t, s->edge_light);
+    if (c->detail & CORNER_TR)
+        add_line(a, px + cw - 2 * t, py, 2 * t, t, s->edge_light);
+    if (c->detail & CORNER_TL)
+        add_line(a, px, py, t, t, s->edge_light);
+}
+
+/* A sunken box around some cells of a panel's bottom border, clear of the border's lines. */
+static void add_box(const Atlas *a, const Screen *s, const Cell *c, int px, int py, int cw,
+                    int ch, int t)
+{
+    int top = py + 2 * t, h = ch - 4 * t;
+    if (c->detail & BOX_MID) {
+        add_line(a, px, top, cw, t, s->edge_shadow);
+        add_line(a, px, top + h - t, cw, t, s->edge_light);
+    }
+    if (c->detail & BOX_LEFT)
+        add_line(a, px, top, t, h, s->edge_shadow);
+    if (c->detail & BOX_RIGHT)
+        add_line(a, px + cw - t, top, t, h, s->edge_light);
+}
+
 /* DOS underscore cursor: like the BIOS default (scanlines 13-14 of a 16-line VGA cell),
  * an eighth of the cell high with a small gap below. In overwrite mode a lower half
- * block, as in Turbo. Drawn in the cell's text color. */
+ * block, as in Turbo. Drawn in the cell's text color. With cursor_bar, the thin upright
+ * line of Windows instead of the underscore. */
 static void add_cursor(const Atlas *a, const Screen *s, int x, int y, int cw, int ch)
 {
     const Cell *c = &s->cells[y * s->cols + x];
     int top = ch / 2, h = ch - ch / 2;
+    if (s->cursor_bar && !s->cursor_block) {
+        int w = ch / 10 > 2 ? ch / 10 : 2;
+        add_quad(a, (float)(x * cw), (float)(y * ch), (float)w, (float)ch, SLOT_SOLID, c->fg);
+        return;
+    }
     if (!s->cursor_block) {
         int gap = ch / 16 > 1 ? ch / 16 : 1;
         h = ch / 8 > 2 ? ch / 8 : 2;
@@ -496,8 +567,12 @@ void render_screen(const Screen *s, uint32_t clear_rgb)
                            clear_rgb & 0xFF, 255);
     SDL_RenderClear(r);
 
+    int edged = 0;
+    for (int i = 0; s->cells && i < s->cols * s->rows; i++)
+        edged += s->cells[i].edges || s->cells[i].detail;
+
     /* worst case per cell: background, glyph, bold copy, extra cursor; plus the cursor */
-    if (!a || !s->cells || !reserve(s->cols * s->rows * 4 + 1)) {
+    if (!a || !s->cells || !reserve(s->cols * s->rows * 4 + 1 + edged * EDGE_QUADS)) {
         if (crt)
             SDL_SetRenderTarget(r, NULL);
         SDL_RenderPresent(r);
@@ -518,6 +593,14 @@ void render_screen(const Screen *s, uint32_t clear_rgb)
                          SLOT_SOLID, c->bg);
         }
 
+    int line = (ch + 8) / 20 > 1 ? (ch + 8) / 20 : 1; /* thickness of the 3D lines */
+    for (int y = 0; edged && y < s->rows; y++)
+        for (int x = 0; x < s->cols; x++) {
+            const Cell *c = &s->cells[y * s->cols + x];
+            if (c->detail)
+                add_box(a, s, c, x * cw, y * ch, cw, ch, line);
+        }
+
     for (int y = 0; y < s->rows; y++)
         for (int x = 0; x < s->cols; x++) {
             const Cell *c = &s->cells[y * s->cols + x];
@@ -526,9 +609,18 @@ void render_screen(const Screen *s, uint32_t clear_rgb)
             int g = font_glyph_index(f, c->ch);
             int slot = g >= 0 ? SLOT_FIRST + g : SLOT_MISSING;
             float px = (float)(x * cw), py = (float)(y * ch);
+            if ((c->detail & TEXT_LOW) && ch >= 18) /* smaller fonts fill the whole cell */
+                py += 1;
             add_quad(a, px, py, (float)cw, (float)ch, slot, c->fg);
             if (c->attr & ATTR_BOLD) /* fake bold: the same glyph again, a bit right */
                 add_quad(a, px + (float)bold, py, (float)cw, (float)ch, slot, c->fg);
+        }
+
+    for (int y = 0; edged && y < s->rows; y++) /* over the glyphs: marks and bold text can touch them */
+        for (int x = 0; x < s->cols; x++) {
+            const Cell *c = &s->cells[y * s->cols + x];
+            if (c->edges || c->detail)
+                add_edges(a, s, c, x * cw, y * ch, cw, ch, line);
         }
 
     if (s->cursor_visible) {

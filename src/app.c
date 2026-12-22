@@ -2699,11 +2699,13 @@ static void draw_autocomplete(Screen *s, Pane *p, Tab *tab, int skip)
 
     Rect box = { x, y, w, h };
     screen_fill(s, box.x, box.y, box.w, box.h, ' ', t->dialog_fg, t->dialog_bg);
-    ui_frame(s, box, false, t->dialog_fg, t->dialog_bg);
+    ui_window(s, box, UI_POPUP, false, t);
+    ui_edges(s, box, UI_POPUP, t);
+    uint32_t list_bg = t->windowed ? t->list_bg : t->dialog_bg;
     for (int r = 0; r < rows; r++) {
         int i = AC.top + r;
         bool sel = i == AC.sel;
-        uint32_t fg = sel ? t->sel_fg : t->dialog_fg, bg = sel ? t->sel_bg : t->dialog_bg;
+        uint32_t fg = sel ? t->sel_fg : t->dialog_fg, bg = sel ? t->sel_bg : list_bg;
         screen_fill(s, x + 1, y + 1 + r, w - 2, 1, ' ', fg, bg);
         screen_text(s, x + 2, y + 1 + r, name_w, AC.items[i].word, fg, bg, 0);
         if (det_w && AC.items[i].detail)
@@ -2785,14 +2787,18 @@ static void draw_signature(Screen *s, Pane *p, Tab *tab, const CSig *sg, int row
     int px = p->text_x + col_of(d, sg->open) - tab->left;
     int x = px - (paren ? (int)(paren - text) : 0) - 1 + skip;
     x = clampi(x, p->rect.x + 1, p->rect.x + p->rect.w - 1 - w);
-    screen_fill(s, x, row, w, 1, ' ', t->dialog_fg, t->dialog_bg);
-    screen_text(s, x + 1, row, w - 2, text + skip, t->dialog_fg, t->dialog_bg, 0);
+    uint32_t fg = t->windowed ? t->tip_fg : t->dialog_fg, bg = t->windowed ? t->tip_bg : t->dialog_bg;
+    screen_fill(s, x, row, w, 1, ' ', fg, bg);
+    screen_text(s, x + 1, row, w - 2, text + skip, fg, bg, 0);
     if (sg->hl0 >= 0) {
         int a = clampi(sg->hl0 - skip, 0, w - 2), b = clampi(sg->hl1 - skip, 0, w - 2);
         char part[256];
         snprintf(part, sizeof part, "%.*s", b - a, text + skip + a);
         screen_text(s, x + 1 + a, row, b - a, part, t->sel_fg, t->sel_bg, 0);
     }
+    for (int i = 0; t->windowed && i < w; i++) /* a thin outline, like a tooltip */
+        screen_edge(s, x + i, row, (uint16_t)(EDGE_T(EDGE_THIN) | EDGE_B(EDGE_THIN) |
+                    (i == 0 ? EDGE_L(EDGE_THIN) : 0) | (i == w - 1 ? EDGE_R(EDGE_THIN) : 0)), 0);
 }
 
 /* ---- init / settings ------------------------------------------------------------------ */
@@ -2894,8 +2900,9 @@ void app_apply_settings(const Settings *s)
 {
     if (same_nocase(s->theme, theme_dark.name) || same_nocase(s->theme, "Phosphor")) /* Dark replaced it */
         A.theme = &theme_dark;
-    else if (same_nocase(s->theme, theme_classic.name))
-        A.theme = &theme_classic;
+    for (int i = 0; i < THEME_COUNT; i++)
+        if (same_nocase(s->theme, themes[i]->name))
+            A.theme = themes[i];
     if (s->line_numbers >= 0)
         A.line_numbers = s->line_numbers != 0;
     A.side_w = s->sidebar_w > 0 ? s->sidebar_w : 0;
@@ -2950,7 +2957,7 @@ void app_store_settings(Settings *s)
 
 uint32_t app_clear_color(void)
 {
-    return A.theme->bg;
+    return A.theme->windowed ? A.theme->desktop : A.theme->bg;
 }
 
 /* ---- drawing ---------------------------------------------------------------------------- */
@@ -3034,9 +3041,11 @@ static void draw_sidebar(Screen *s)
     bool focused = A.focus < 0;
 
     screen_fill(s, r.x, r.y, r.w, r.h, ' ', t->side_file, t->side_bg);
-    ui_frame(s, r, focused, focused ? t->frame_active : t->frame_inactive, t->side_bg);
-    screen_text(s, r.x + 2, r.y, r.w - 4, " EXPLORER ",
-                focused ? t->tab_active : t->tab_inactive, t->side_bg, 0);
+    UiBar bar = ui_bar(t, focused);
+    ui_window(s, r, UI_PANE, focused, t);
+    screen_text(s, r.x + (t->windowed ? 1 : 2), r.y, r.w - 4, t->windowed ? "Explorer" : " EXPLORER ",
+                focused ? bar.title_fg : bar.title_dim, bar.title_bg, t->windowed ? ATTR_BOLD : 0);
+    ui_edges(s, r, UI_PANE, t);
 
     int ih = r.h - 2, iw = r.w - 2;
     int total = explorer_count();
@@ -3074,25 +3083,35 @@ static void draw_sidebar(Screen *s)
         ui_vscroll(s, r.x + r.w - 1, r.y + 1, ih, A.side_top, ih, total, t);
 }
 
-static void draw_tabs(Screen *s, Pane *p)
+static void draw_tabs(Screen *s, Pane *p, bool focused)
 {
     const Theme *t = A.theme;
     Rect r = p->rect;
-    int x = r.x + 2, xmax = r.x + r.w - 2;
+    UiBar bar = ui_bar(t, focused);
+    bool raised = t->windowed && p->ntabs > 1; /* one file is just the window's title */
+    int x = r.x + (t->windowed ? 1 : 2), xmax = r.x + r.w - (t->windowed ? 1 : 2);
+    const char *on = !t->windowed ? "[ %s%s ]" : raised ? " %s%s " : "%s%s";
+    const char *off = t->windowed ? " %s%s " : "  %s%s  ";
     for (int i = 0; i < p->ntabs; i++) {
         const Doc *d = A.docs[p->tabs[i].doc];
         bool act = i == p->active;
         char label[512];
-        snprintf(label, sizeof label, act ? "[ %s%s ]" : "  %s%s  ", d->name, d->modified ? "*" : "");
+        snprintf(label, sizeof label, act ? on : off, d->name, d->modified ? "*" : "");
         int len = text_width(label);
         if (i == 0 && x + len > xmax)
             len = xmax - x; /* narrow pane: cut the first label rather than hide it */
         if (len > 0 && x + len > xmax) {
             if (x < xmax)
-                screen_put(s, x, r.y, CH_MORE, t->tab_inactive, t->bg, 0);
+                screen_put(s, x, r.y, CH_MORE, bar.title_dim, bar.title_bg, 0);
             break;
         }
-        screen_text(s, x, r.y, len, label, act ? t->tab_active : t->tab_inactive, t->bg, 0);
+        if (act && raised) {
+            screen_text(s, x, r.y, len, label, t->dialog_fg, t->face, ATTR_BOLD);
+            screen_edge(s, x, r.y, EDGE_L(EDGE_LIGHT), 0);
+            screen_edge(s, x + len - 1, r.y, EDGE_R(EDGE_DARK), 0);
+        } else
+            screen_text(s, x, r.y, len, label, act ? bar.title_fg : bar.title_dim, bar.title_bg,
+                        act && t->windowed ? ATTR_BOLD : 0);
         p->hits[p->nhits++] = (TabHit){ x, x + len };
         x += len + 1;
     }
@@ -3118,6 +3137,21 @@ static void mark_matches(const char *line, size_t len, uint8_t *marks)
     }
 }
 
+/* A dialog's title: in the frame like Turbo's, or at the left of the title bar. */
+static void draw_title(Screen *s, Rect r, const char *text, bool center, bool focused)
+{
+    const Theme *t = A.theme;
+    if (t->windowed) {
+        UiBar bar = ui_bar(t, focused);
+        screen_text(s, r.x + 1, r.y, r.w - 2, text, bar.title_fg, bar.title_bg, ATTR_BOLD);
+        return;
+    }
+    char title[96];
+    snprintf(title, sizeof title, " %s ", text);
+    screen_text(s, center ? r.x + (r.w - text_width(title)) / 2 : r.x + 2, r.y, r.w - 4, title,
+                t->dialog_fg, t->dialog_bg, 0);
+}
+
 static void draw_find_box(Screen *s, Pane *p, Doc *d, Tab *tab, bool focused)
 {
     const Theme *t = A.theme;
@@ -3128,8 +3162,9 @@ static void draw_find_box(Screen *s, Pane *p, Doc *d, Tab *tab, bool focused)
     bool rep = A.find.replace;
     Rect box = { r.x + r.w - 2 - w, r.y + 1, w, rep ? 4 : 3 };
     screen_fill(s, box.x, box.y, box.w, box.h, ' ', t->dialog_fg, t->dialog_bg);
-    ui_frame(s, box, true, t->dialog_fg, t->dialog_bg);
-    screen_text(s, box.x + 2, box.y, w - 4, rep ? " Replace " : " Find ", t->dialog_fg, t->dialog_bg, 0);
+    ui_window(s, box, UI_DIALOG, focused, t);
+    draw_title(s, box, rep ? "Replace" : "Find", false, focused);
+    ui_edges(s, box, UI_DIALOG, t);
     int label = rep ? 6 : 0; /* "Find " / "With " in front of the fields */
     if (rep) {
         screen_text(s, box.x + 2, box.y + 1, 5, "Find", t->dialog_fg, t->dialog_bg, 0);
@@ -3160,9 +3195,13 @@ static void draw_find_box(Screen *s, Pane *p, Doc *d, Tab *tab, bool focused)
         utf8_next(&shown, e);
         tw--;
     }
-    uint32_t fbg = A.find.fresh ? t->sel_bg : t->dialog_bg;
+    uint32_t field_bg = t->windowed ? t->bg : t->dialog_bg;
+    uint32_t fbg = A.find.fresh ? t->sel_bg : field_bg;
     uint32_t ffg = A.find.fresh ? t->sel_fg : t->dialog_fg;
+    if (t->windowed)
+        screen_fill(s, fx, box.y + 1, fw, 1, ' ', t->text, field_bg);
     screen_text(s, fx, box.y + 1, fw, shown, ffg, fbg, 0);
+    ui_field(s, fx, box.y + 1, fw, t);
     screen_text(s, box.x + w - 2 - clen, box.y + 1, clen, count, t->dialog_fg, t->dialog_bg, 0);
 
     int rw = 0;
@@ -3175,7 +3214,10 @@ static void draw_find_box(Screen *s, Pane *p, Doc *d, Tab *tab, bool focused)
             utf8_next(&rs, e);
             rw--;
         }
-        screen_text(s, fx, box.y + 2, rfw, rs, t->dialog_fg, t->dialog_bg, 0);
+        if (t->windowed)
+            screen_fill(s, fx, box.y + 2, rfw, 1, ' ', t->text, field_bg);
+        screen_text(s, fx, box.y + 2, rfw, rs, t->dialog_fg, field_bg, 0);
+        ui_field(s, fx, box.y + 2, rfw, t);
     }
 
     if (focused && A.find.focused) {
@@ -3200,7 +3242,8 @@ static void draw_pane(Screen *s, int pi, bool focused)
     Pane *p = &A.panes[pi];
     Rect r = p->rect;
 
-    ui_frame(s, r, focused, focused ? t->frame_active : t->frame_inactive, t->bg);
+    UiBar bar = ui_bar(t, focused);
+    ui_window(s, r, UI_PANE, focused, t);
     p->nhits = 0;
 
     int bx = r.x + 1, by = r.y + 1, bw = r.w - 2, bh = r.h - 2;
@@ -3212,6 +3255,7 @@ static void draw_pane(Screen *s, int pi, bool focused)
         return;
 
     if (p->ntabs == 0) {
+        ui_edges(s, r, UI_PANE, t);
         static const char *msg[] = { "No file open", "", "Ctrl+E  explorer", "Enter   open file" };
         for (int i = 0; i < 4; i++) {
             int len = text_width(msg[i]);
@@ -3221,7 +3265,7 @@ static void draw_pane(Screen *s, int pi, bool focused)
         return;
     }
 
-    draw_tabs(s, p);
+    draw_tabs(s, p, focused);
 
     Tab *tab = &p->tabs[p->active];
     Doc *d = tab_doc(tab);
@@ -3277,7 +3321,7 @@ static void draw_pane(Screen *s, int pi, bool focused)
         uint32_t dg_fg = dg && dg->kind == LOC_ERROR ? t->error : t->warning;
         uint32_t mark_fg, mark = marks_change(hunks, nhunks, li, nlines, &mark_fg);
         if (mark)
-            screen_put(s, r.x, by + row, mark, mark_fg, t->bg, 0);
+            screen_put(s, r.x, by + row, mark, mark_fg, bar.status_bg, 0);
         if (gw) {
             char num[32];
             snprintf(num, sizeof num, "%*zu ", (gw - 1) & 15, (li + 1) % 100000000);
@@ -3333,20 +3377,18 @@ static void draw_pane(Screen *s, int pi, bool focused)
             }
     }
 
-    if (focused)
-        ui_vscroll(s, r.x + r.w - 1, by, bh, (int)tab->top, bh, (int)nlines, t);
-
     /* bottom border: modified marker + line:col on the left, file info on the right */
-    char info[300];
+    char info[300], pos[64];
+    snprintf(pos, sizeof pos, t->windowed ? "Ln %zu, Col %d" : "%zu:%d", cline + 1, ccol + 1);
     const char *cmdline = focused ? vim_cmdline() : NULL;
     if (cmdline) /* vim's : / ? line takes the left of the border */
         snprintf(info, sizeof info, " %s ", cmdline);
     else if (tab->ncurs > 1)
-        snprintf(info, sizeof info, " %s%zu:%d  %d cursors ", d->modified ? "* " : "", cline + 1,
-                 ccol + 1, tab->ncurs);
+        snprintf(info, sizeof info, " %s%s  %d cursors ", d->modified ? "* " : "", pos, tab->ncurs);
     else
-        snprintf(info, sizeof info, " %s%zu:%d ", d->modified ? "* " : "", cline + 1, ccol + 1);
-    int ilen = screen_text(s, r.x + 2, r.y + r.h - 1, r.w - 4, info, t->info, t->bg, 0);
+        snprintf(info, sizeof info, " %s%s ", d->modified ? "* " : "", pos);
+    int ilen = screen_text(s, r.x + 2, r.y + r.h - 1, r.w - 4, info, t->info, bar.status_bg, 0);
+    ui_status_box(s, r.x + 2, r.y + r.h - 1, ilen, t);
     char kind[112], mode[64] = "";
     if (focused && vim_enabled()) {
         vim_label(mode, sizeof mode - 2);
@@ -3360,17 +3402,22 @@ static void draw_pane(Screen *s, int pi, bool focused)
     int klen = text_width(kind);
     int kx = r.x + r.w - 2 - klen;
     bool kind_fits = kx > r.x + 2 + ilen;
-    if (kind_fits)
-        screen_text(s, kx, r.y + r.h - 1, klen, kind, t->info, t->bg, 0);
+    if (kind_fits) {
+        screen_text(s, kx, r.y + r.h - 1, klen, kind, t->info, bar.status_bg, 0);
+        ui_status_box(s, kx, r.y + r.h - 1, klen, t);
+    }
     /* the cursor line's error between them: it may not fit next to the code */
     const Diag *here = focused && !cmdline ? marks_diag(tab->doc, cline) : NULL;
     int room = (kind_fits ? kx : r.x + r.w - 2) - (r.x + 2 + ilen) - 3;
     if (here && room > 8) {
         int w = screen_text(s, r.x + 3 + ilen, r.y + r.h - 1, room, here->msg,
-                            here->kind == LOC_ERROR ? t->error : t->warning, t->bg, 0);
-        screen_put(s, r.x + 2 + ilen, r.y + r.h - 1, ' ', t->info, t->bg, 0);
-        screen_put(s, r.x + 3 + ilen + w, r.y + r.h - 1, ' ', t->info, t->bg, 0);
+                            here->kind == LOC_ERROR ? t->error : t->warning, bar.status_bg, 0);
+        screen_put(s, r.x + 2 + ilen, r.y + r.h - 1, ' ', t->info, bar.status_bg, 0);
+        screen_put(s, r.x + 3 + ilen + w, r.y + r.h - 1, ' ', t->info, bar.status_bg, 0);
     }
+    ui_edges(s, r, UI_PANE, t);
+    if (focused)
+        ui_vscroll(s, r.x + r.w - 1, by, bh, (int)tab->top, bh, (int)nlines, t);
 
     if (focused && cmdline) { /* the cursor is on the : line */
         s->cursor_visible = true;
@@ -3421,6 +3468,11 @@ void app_draw(Screen *s)
     const Theme *t = A.theme;
     screen_fill(s, 0, 0, s->cols, s->rows, ' ', t->text, t->bg);
     s->cursor_visible = false;
+    s->cursor_bar = t->windowed;
+    s->edge_light = t->light;
+    s->edge_shadow = t->shadow;
+    s->edge_dark = t->dark;
+    s->edge_gap = t->desktop;
     A.cols = s->cols;
     A.rows = s->rows;
 
@@ -4794,6 +4846,8 @@ static void dlg_click(int cx, int cy, int clicks)
 
 static void draw_shadow(Screen *s, int x, int y, int w, int h)
 {
+    if (A.theme->windowed)
+        return;
     /* Turbo-style drop shadow: two columns right, one row below */
     for (int yy = y + 1; yy <= y + h; yy++)
         for (int xx = x + 2; xx < x + w + 2; xx++) {
@@ -4823,10 +4877,11 @@ static void draw_dialog(Screen *s)
 
     draw_shadow(s, x, y, w, h);
     screen_fill(s, x, y, w, h, ' ', t->dialog_fg, t->dialog_bg);
-    ui_frame(s, (Rect){ x, y, w, h }, true, t->dialog_fg, t->dialog_bg);
-    char title[96];
-    snprintf(title, sizeof title, " %s ", D.title);
-    screen_text(s, x + (w - text_width(title)) / 2, y, w - 4, title, t->dialog_fg, t->dialog_bg, 0);
+    Rect box = { x, y, w, h };
+    ui_window(s, box, UI_DIALOG, true, t);
+    draw_title(s, box, D.title, true, true);
+    ui_edges(s, box, UI_DIALOG, t);
+    uint32_t list_bg = t->windowed ? t->list_bg : t->dialog_bg;
 
     /* the input field: theme colors, like Turbo's edit boxes */
     int fx = x + 2, fw = w - 4;
@@ -4839,6 +4894,7 @@ static void draw_dialog(Screen *s)
         tw--;
     }
     screen_text(s, fx + 1, y + 1, fw - 1, shown, t->text, t->bg, 0);
+    ui_field(s, fx, y + 1, fw, t);
     uint64_t since = plat_ticks_ms() - A.blink_epoch;
     s->cursor_visible = !A.blink || !A.win_focused || (since / BLINK_MS) % 2 == 0;
     s->cursor_block = false;
@@ -4862,7 +4918,7 @@ static void draw_dialog(Screen *s)
         for (int r = 0; r < rows && D.top + r < D.nshown; r++) {
             int i = D.shown[D.top + r];
             bool sel = D.top + r == D.sel;
-            uint32_t fg = sel ? t->sel_fg : t->dialog_fg, bg = sel ? t->sel_bg : t->dialog_bg;
+            uint32_t fg = sel ? t->sel_fg : t->dialog_fg, bg = sel ? t->sel_bg : list_bg;
             int ry = y + 2 + r;
             screen_fill(s, x + 1, ry, w - 2, 1, ' ', fg, bg);
             if (D.kind == DLG_PALETTE) {
@@ -4963,10 +5019,10 @@ static void draw_msgbox(Screen *s)
 
     draw_shadow(s, x, y, w, h);
     screen_fill(s, x, y, w, h, ' ', t->dialog_fg, t->dialog_bg);
-    ui_frame(s, (Rect){ x, y, w, h }, true, t->dialog_fg, t->dialog_bg);
-    char title[96];
-    snprintf(title, sizeof title, " %s ", MB.title);
-    screen_text(s, x + (w - text_width(title)) / 2, y, w - 4, title, t->dialog_fg, t->dialog_bg, 0);
+    Rect box = { x, y, w, h };
+    ui_window(s, box, UI_DIALOG, true, t);
+    draw_title(s, box, MB.title, true, true);
+    ui_edges(s, box, UI_DIALOG, t);
 
     char line[256];
     for (int i = 0; i < nl; i++) {
@@ -4979,12 +5035,17 @@ static void draw_msgbox(Screen *s)
     for (int i = 0; i < MB.n; i++) {
         bool sel = i == MB.sel;
         uint32_t fg = sel ? t->sel_fg : t->text, bg = sel ? t->sel_bg : t->bg;
+        if (t->windowed) {
+            fg = t->dialog_fg;
+            bg = t->face;
+        }
         screen_fill(s, bx, MB.by, MB.bw[i], 1, ' ', fg, bg);
         screen_text(s, bx + 2, MB.by, MB.bw[i] - 4, MB.buttons[i], fg, bg, sel ? ATTR_BOLD : 0);
         if (sel) { /* Turbo-style arrows on the default button */
             screen_put(s, bx, MB.by, CH_RIGHT, fg, bg, 0);
             screen_put(s, bx + MB.bw[i] - 1, MB.by, 0x25C4u /* ◄ */, fg, bg, 0);
         }
+        ui_button(s, bx, MB.by, MB.bw[i], t);
         MB.bx[i] = bx;
         bx += MB.bw[i] + 2;
     }
@@ -5473,17 +5534,22 @@ static void draw_output(Screen *s)
     Rect r = O.rect;
     bool focused = O.focused;
     screen_fill(s, r.x, r.y, r.w, r.h, ' ', t->text, t->bg);
-    ui_frame(s, r, focused, focused ? t->frame_active : t->frame_inactive, t->bg);
+    UiBar bar = ui_bar(t, focused);
+    ui_window(s, r, UI_PANE, focused, t);
     const char *title = O.shown == OUT_RUN ? " RUN " : O.shown == OUT_SEARCH ? " SEARCH " : " BUILD ";
-    int tl = screen_text(s, r.x + 2, r.y, r.w - 4, title, focused ? t->tab_active : t->tab_inactive, t->bg, 0);
+    if (t->windowed)
+        title = O.shown == OUT_RUN ? "Run" : O.shown == OUT_SEARCH ? "Search" : "Build";
+    int tl = screen_text(s, r.x + (t->windowed ? 1 : 2), r.y, r.w - 4, title,
+                         focused ? bar.title_fg : bar.title_dim, bar.title_bg, t->windowed ? ATTR_BOLD : 0);
     if (O.status[0]) {
         char st[112];
         snprintf(st, sizeof st, " %s ", O.status);
         int sl = text_width(st);
         int sx = r.x + r.w - 2 - sl;
         if (sx > r.x + 2 + tl)
-            screen_text(s, sx, r.y, sl, st, t->info, t->bg, 0);
+            screen_text(s, sx, r.y, sl, st, t->windowed ? bar.title_fg : t->info, bar.title_bg, 0);
     }
+    ui_edges(s, r, UI_PANE, t);
 
     int ih = r.h - 2, iw = r.w - 2;
     if (ih < 1 || iw < 1)
@@ -6721,6 +6787,7 @@ static void cmd_replace(void) { open_replace(); }
 static void cmd_close_tab(void) { close_focused_tab(); }
 static void cmd_theme_classic(void) { A.theme = &theme_classic; }
 static void cmd_theme_dark(void) { A.theme = &theme_dark; }
+static void cmd_theme_visual(void) { A.theme = &theme_visual; }
 static void cmd_line_numbers(void) { A.line_numbers = !A.line_numbers; }
 static void cmd_focus_explorer(void) { toggle_explorer_focus(); }
 static void cmd_refresh(void) { files_changed(); marks_refresh_git(); }
@@ -8831,6 +8898,7 @@ static const Command *commands(int *n)
         { "Build: Set Run Command...",       "",               cmd_set_run_command },
         { "View: Theme Classic (blue)",      "Ctrl+T",         cmd_theme_classic },
         { "View: Theme Dark (black)",        "Ctrl+T",         cmd_theme_dark },
+        { "View: Theme Visual C++ (white, gray)", "Ctrl+T",     cmd_theme_visual },
         { "View: Toggle Line Numbers",       "Ctrl+Shift+L",   cmd_line_numbers },
         { "View: Toggle Explorer",           "Ctrl+B",         cmd_toggle_explorer },
         { "View: Toggle Output Panel",       "Ctrl+J, Ctrl+`", cmd_toggle_output },
@@ -8915,8 +8983,12 @@ static bool handle_global_key(int key, unsigned mods)
     case '0':
         render_set_step(render_default_step(plat_display_scale()));
         return true;
-    case 't': /* switch theme (the palette has both themes too) */
-        A.theme = A.theme == &theme_classic ? &theme_dark : &theme_classic;
+    case 't': /* next theme (the palette has them all too) */
+        for (int i = 0; i < THEME_COUNT; i++)
+            if (A.theme == themes[i]) {
+                A.theme = themes[(i + 1) % THEME_COUNT];
+                break;
+            }
         return true;
     case 'l': /* Ctrl+Shift+L: line numbers */
         if (!shift)

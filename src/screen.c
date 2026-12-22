@@ -38,6 +38,17 @@ void screen_put(Screen *s, int x, int y, uint32_t ch, uint32_t fg, uint32_t bg, 
     c->fg = fg;
     c->bg = bg;
     c->attr = attr;
+    c->detail = 0;
+    c->edges = 0;
+}
+
+void screen_edge(Screen *s, int x, int y, uint16_t edges, uint8_t detail)
+{
+    if (x < 0 || y < 0 || x >= s->cols || y >= s->rows)
+        return;
+    Cell *c = &s->cells[y * s->cols + x];
+    c->edges |= edges;
+    c->detail |= detail;
 }
 
 void screen_fill(Screen *s, int x, int y, int w, int h, uint32_t ch, uint32_t fg, uint32_t bg)

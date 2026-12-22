@@ -39,6 +39,29 @@ static inline bool rect_contains(Rect r, int x, int y)
 /* Frame around r, double lines when dbl (the focused window, like Turbo). */
 void ui_frame(Screen *s, Rect r, bool dbl, uint32_t fg, uint32_t bg);
 
+/* Frames in the theme's own style: like ui_frame, or in a windowed theme gray panels with
+ * a title bar. Draw the frame, then what goes into the border, then ui_edges, which adds the
+ * 3D lines (nothing in the other themes), then the scrollbar. */
+typedef enum {
+    UI_PANE,   /* the panels of the main window */
+    UI_DIALOG, /* boxes on top, with a title */
+    UI_POPUP,  /* a small list, no title */
+} UiKind;
+void ui_window(Screen *s, Rect r, UiKind kind, bool focused, const Theme *t);
+void ui_edges(Screen *s, Rect r, UiKind kind, const Theme *t);
+
+/* Colors for text in the top and bottom borders of a panel. */
+typedef struct {
+    uint32_t title_bg, title_fg, title_dim;
+    uint32_t status_bg;
+} UiBar;
+UiBar ui_bar(const Theme *t, bool focused);
+
+/* A sunken box (windowed themes): around text in a bottom border, a text field, a button. */
+void ui_status_box(Screen *s, int x, int y, int w, const Theme *t);
+void ui_field(Screen *s, int x, int y, int w, const Theme *t);
+void ui_button(Screen *s, int x, int y, int w, const Theme *t);
+
 /* Vertical scrollbar in column x, rows y..y+h-1: ▲ ▒▒■▒▒ ▼ */
 void ui_vscroll(Screen *s, int x, int y, int h, int first, int visible, int total, const Theme *t);
 

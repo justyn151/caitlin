@@ -8,11 +8,15 @@ keys you already know (Ctrl+S, Ctrl+C, Ctrl+Z…), and runs on Windows, Linux an
 
 ![cedit, Dark theme, two panes side by side](docs/dark.png)
 
+![cedit, Visual C++ theme, white panes in gray 3D windows](docs/visual.png)
+
 ## Features
 
 - **The look**: two bitmap fonts, the authentic **IBM** XGA one and the modern
-  **Terminus** (F1 > *Font*), resizable with Ctrl+Plus/Minus or Ctrl+wheel. Two themes: **Classic** (navy blue) and
-  **Dark** (light gray on black, soft colors). DOS-style blinking underscore cursor.
+  **Terminus** (F1 > *Font*), resizable with Ctrl+Plus/Minus or Ctrl+wheel. Three themes: **Classic** (navy blue),
+  **Dark** (light gray on black, soft colors) and **Visual C++** (white paper in gray 3D windows with
+  title bars, like Microsoft's editors of the late 90s). DOS-style blinking underscore cursor, or
+  an upright line in Visual C++.
 - **No menus, no status bar**: just framed panes. Tabs sit in each pane's top border; line,
   column, file type and line endings in the bottom border.
 - **Explorer** sidebar with a folder tree, **tabs**, and **split** panes (side by side or
@@ -144,7 +148,7 @@ You can also drop files onto the window.
 | Ctrl+1 / Ctrl+2, Ctrl+Tab | Switch pane, switch tab |
 | Alt+Shift+arrows | Resize the focused panel |
 | Ctrl+Plus / Minus / 0 | Font size bigger / smaller / default |
-| Ctrl+T | Switch theme |
+| Ctrl+T | Next theme |
 | Ctrl+Shift+L | Line numbers on / off |
 | Insert | Overwrite mode |
 | Alt+Enter | Fullscreen |

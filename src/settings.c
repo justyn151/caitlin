@@ -99,7 +99,7 @@ void settings_save(const Settings *s)
         "# F1 > \"Open Settings\". cedit also writes it when it closes (window position,\n"
         "# font size, theme...).\n"
         "\n"
-        "# Classic (blue) or Dark (black). Ctrl+T switches.\n"
+        "# Classic (blue), Dark (black) or Visual C++ (white, gray panels). Ctrl+T switches.\n"
         "theme=%s\n"
         "\n"
         "# Font: IBM (classic PC) or Terminus (modern). F1 > \"Font\" switches too.\n"
