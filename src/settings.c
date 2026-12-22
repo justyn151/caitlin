@@ -63,6 +63,7 @@ void settings_load(Settings *s)
         else if (strcmp(key, "window_h") == 0)     { wh = iv; have |= 8; }
         else if (strcmp(key, "window_maximized") == 0) wmax = iv;
         else if (strcmp(key, "font_height") == 0)  s->font_height = iv;
+        else if (strcmp(key, "font") == 0)         snprintf(s->font, sizeof s->font, "%s", val);
         else if (strcmp(key, "theme") == 0)        snprintf(s->theme, sizeof s->theme, "%s", val);
         else if (strcmp(key, "line_numbers") == 0) s->line_numbers = iv ? 1 : 0;
         else if (strcmp(key, "sidebar_width") == 0) s->sidebar_w = iv;
@@ -99,7 +100,12 @@ void settings_save(const Settings *s)
         "# Classic (blue) or Dark (black). Ctrl+T switches.\n"
         "theme=%s\n"
         "\n"
-        "# Text size: character height in pixels, one of 14 16 20 23 28 32 40 48 56 64 69 80 92 112.\n"
+        "# Font: IBM (classic PC) or Terminus (modern). F1 > \"Font\" switches too.\n"
+        "font=%s\n"
+        "\n"
+        "# Text size: character height in pixels; the font's nearest size is used.\n"
+        "# IBM: 20 40 60 80 100 120 are sharpest, 15 25 30 35 50 70 are smoothed.\n"
+        "# Terminus, all sharp: 14 16 18 20 22 24 28 32 36 40 44 48 56 64 72 84 96 112.\n"
         "# Ctrl+Plus / Ctrl+Minus change it.\n"
         "font_height=%d\n"
         "\n"
@@ -138,7 +144,7 @@ void settings_save(const Settings *s)
         "\n"
         "# Window position and size, saved when cedit closes.\n"
         "window_x=%d\nwindow_y=%d\nwindow_w=%d\nwindow_h=%d\nwindow_maximized=%d\n",
-        s->theme[0] ? s->theme : "Classic", s->font_height, s->line_numbers > 0 ? 1 : 0,
+        s->theme[0] ? s->theme : "Classic", s->font[0] ? s->font : "IBM", s->font_height, s->line_numbers > 0 ? 1 : 0,
         s->tab_width > 0 ? s->tab_width : 4, s->autocomplete != 0 ? 1 : 0,
         s->trim_whitespace != 0 ? 1 : 0, s->final_newline != 0 ? 1 : 0, s->vim > 0 ? 1 : 0,
         s->crt > 0 ? 1 : 0,

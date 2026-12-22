@@ -10,8 +10,8 @@ keys you already know (Ctrl+S, Ctrl+C, Ctrl+Z…), and runs on Windows, Linux an
 
 ## Features
 
-- **The look**: authentic IBM EGA/VGA/XGA bitmap fonts, crisp at every size (14 size
-  steps, Ctrl+Plus/Minus or Ctrl+wheel). Two themes: **Classic** (navy blue) and
+- **The look**: two bitmap fonts, the authentic **IBM** XGA one and the modern
+  **Terminus** (F1 > *Font*), resizable with Ctrl+Plus/Minus or Ctrl+wheel. Two themes: **Classic** (navy blue) and
   **Dark** (light gray on black, soft colors). DOS-style blinking underscore cursor.
 - **No menus, no status bar**: just framed panes. Tabs sit in each pane's top border; line,
   column, file type and line endings in the bottom border.
@@ -193,7 +193,7 @@ Not there: regular expressions, named registers, marks, macros, `:g`, block visu
 ## Settings
 
 F1 > **Open Settings** opens `settings.ini` in the editor; saving it applies the changes
-right away. It holds the theme, font size, tab width, line numbers, autocomplete, trimming
+right away. It holds the theme, font, font size, tab width, line numbers, autocomplete, trimming
 trailing whitespace and adding a final line break on save, CRT effect, cursor blink, whether
 to reopen the last session, and the window size. It lives in
 `%APPDATA%\cedit` on Windows, `~/.local/share/cedit` on Linux and `~/Library/Application
@@ -212,6 +212,8 @@ and what might come later.
 
 - [SDL3](https://libsdl.org) — zlib license (`vendor/SDL3`)
 - [The Ultimate Oldschool PC Font Pack](https://int10h.org/oldschool-pc-fonts/) by
-  VileR — CC BY-SA 4.0 (`fonts/`, baked into `src/font_data.c`)
+  VileR — CC BY-SA 4.0 (IBM XGA 12x20 in `fonts/`, baked into `src/font_data.c`)
+- [Terminus Font](https://terminus-font.sourceforge.net) by Dimitar Toshkov Zhekov — SIL
+  Open Font License 1.1 (`fonts/terminus/`, baked into `src/font_data.c`)
 - [stb_truetype](https://github.com/nothings/stb) — public domain / MIT, used only by the
   font baking tool (`tools/fontbake.c`)

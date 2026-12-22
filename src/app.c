@@ -2887,6 +2887,7 @@ static void reload_settings(void)
     Settings s;
     settings_load(&s);
     app_apply_settings(&s);
+    render_set_font(render_font_by_name(s.font));
     int step = render_step_for_height(s.font_height);
     if (step >= 0)
         render_set_step(step);
@@ -2907,6 +2908,7 @@ static bool is_settings_file(const char *path)
 void app_store_settings(Settings *s)
 {
     snprintf(s->theme, sizeof s->theme, "%s", A.theme->name);
+    snprintf(s->font, sizeof s->font, "%s", render_font_name(render_font()));
     s->line_numbers = A.line_numbers ? 1 : 0;
     s->sidebar_w = A.side_w;
     s->crt = render_crt() ? 1 : 0;
@@ -5920,6 +5922,8 @@ static void cmd_theme_dark(void) { A.theme = &theme_dark; }
 static void cmd_line_numbers(void) { A.line_numbers = !A.line_numbers; }
 static void cmd_focus_explorer(void) { toggle_explorer_focus(); }
 static void cmd_refresh(void) { files_changed(); }
+static void cmd_font_ibm(void) { render_set_font(render_font_by_name("IBM")); }
+static void cmd_font_terminus(void) { render_set_font(render_font_by_name("Terminus")); }
 static void cmd_font_bigger(void) { render_set_step(render_step() + 1); }
 static void cmd_font_smaller(void) { render_set_step(render_step() - 1); }
 static void cmd_font_default(void) { render_set_step(render_default_step(plat_display_scale())); }
@@ -8015,6 +8019,8 @@ static const Command *commands(int *n)
         { "View: Split Side by Side",        "Ctrl+\\",        cmd_split_side },
         { "View: Split Stacked",             "Ctrl+\\",        cmd_split_stack },
         { "View: Single Pane",               "Ctrl+\\",        cmd_split_none },
+        { "View: Font IBM (classic)",        "",               cmd_font_ibm },
+        { "View: Font Terminus (modern)",    "",               cmd_font_terminus },
         { "View: Bigger Font",               "Ctrl+=",         cmd_font_bigger },
         { "View: Smaller Font",              "Ctrl+-",         cmd_font_smaller },
         { "View: Default Font Size",         "Ctrl+0",         cmd_font_default },

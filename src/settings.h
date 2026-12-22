@@ -10,6 +10,7 @@
 typedef struct {
     bool has_window;
     WindowRect window;
+    char font[32];      /* font name, "" = default */
     int font_height;    /* cell height in pixels, 0 = default for the display */
     char theme[32];     /* theme name, "" = default */
     int line_numbers;   /* 1/0, -1 = default */

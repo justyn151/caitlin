@@ -16,10 +16,9 @@ typedef struct {
 
 #define FONT_ROW_BYTES(f) (((f)->width + 7) / 8)
 
-extern const Font font_ega_8x14;
-extern const Font font_vga_8x16;
 extern const Font font_xga_12x20;
-extern const Font font_xga_12x23;
+extern const Font font_ter_8x14, font_ter_8x16, font_ter_10x18, font_ter_10x20;
+extern const Font font_ter_11x22, font_ter_12x24, font_ter_14x28, font_ter_16x32;
 
 /* Index of the glyph for codepoint cp, or -1 if the font doesn't have it. */
 int font_glyph_index(const Font *f, uint32_t cp);

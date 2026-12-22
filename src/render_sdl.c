@@ -1,10 +1,11 @@
 /* render_sdl.c - bitmap-font cell renderer on SDL3.
  *
- * Each font becomes one texture atlas (white glyphs, transparent elsewhere).
+ * The current size's font becomes one texture atlas (white glyphs, transparent elsewhere).
  * A frame is one SDL_RenderGeometry call: a background quad per cell (only
  * where it differs from the clear color), then a glyph quad per non-blank cell,
- * tinted with per-vertex colors. Nearest sampling + whole-number scales keep
- * every pixel sharp. */
+ * tinted with per-vertex colors. Whole-number scales use nearest sampling, so every
+ * pixel is sharp; in-between sizes are drawn into the atlas at their final size, with
+ * smoothed edges. */
 #include "render.h"
 #include "font.h"
 #include "sdl_internal.h"
@@ -21,39 +22,46 @@ typedef struct {
     const Font *font;
     SDL_Texture *tex;
     int tex_w, tex_h;
+    int tile_w, tile_h; /* one glyph's size in the texture */
 } Atlas;
 
+/* A size: a bitmap font drawn with cells of `height` pixels. */
 typedef struct {
-    int atlas;  /* index into g_atlas */
-    int scale;
+    const Font *font;
+    int height;
 } Step;
 
-enum { F_EGA, F_VGA, F_XGA, F_XGA23, FONT_COUNT };
-static const Font *const g_fonts[FONT_COUNT] = { &font_ega_8x14, &font_vga_8x16, &font_xga_12x20,
-                                                 &font_xga_12x23 };
-static Atlas g_atlas[FONT_COUNT];
-
-/* Sizes, by cell height: every step is a whole-number scale of a real font,
- * and the four fonts interleave so each step is 8-25% bigger than the last. */
-static const Step g_steps[] = {
-    {F_EGA, 1},   /* 14 px */
-    {F_VGA, 1},   /* 16 */
-    {F_XGA, 1},   /* 20 */
-    {F_XGA23, 1}, /* 23 */
-    {F_EGA, 2},   /* 28 */
-    {F_VGA, 2},   /* 32 */
-    {F_XGA, 2},   /* 40 */
-    {F_VGA, 3},   /* 48 */
-    {F_EGA, 4},   /* 56 */
-    {F_VGA, 4},   /* 64 */
-    {F_XGA23, 3}, /* 69 */
-    {F_XGA, 4},   /* 80 */
-    {F_XGA23, 4}, /* 92 */
-    {F_EGA, 8},   /* 112 */
+/* IBM XGA: one design at every size. Multiples of 20 are pixel-sharp, the sizes between
+ * are smoothed. All are multiples of 5, which keeps the 12:20 shape exact. */
+static const Step g_ibm_steps[] = {
+    {&font_xga_12x20, 15}, {&font_xga_12x20, 20}, {&font_xga_12x20, 25}, {&font_xga_12x20, 30},
+    {&font_xga_12x20, 35}, {&font_xga_12x20, 40}, {&font_xga_12x20, 50}, {&font_xga_12x20, 60},
+    {&font_xga_12x20, 70}, {&font_xga_12x20, 80}, {&font_xga_12x20, 100}, {&font_xga_12x20, 120},
 };
-#define STEP_COUNT ((int)(sizeof g_steps / sizeof g_steps[0]))
 
+/* Terminus: drawn by hand for each size up to 32, whole multiples above. Always sharp. */
+static const Step g_terminus_steps[] = {
+    {&font_ter_8x14, 14},  {&font_ter_8x16, 16},  {&font_ter_10x18, 18}, {&font_ter_10x20, 20},
+    {&font_ter_11x22, 22}, {&font_ter_12x24, 24}, {&font_ter_14x28, 28}, {&font_ter_16x32, 32},
+    {&font_ter_10x18, 36}, {&font_ter_10x20, 40}, {&font_ter_11x22, 44}, {&font_ter_12x24, 48},
+    {&font_ter_14x28, 56}, {&font_ter_16x32, 64}, {&font_ter_12x24, 72}, {&font_ter_14x28, 84},
+    {&font_ter_16x32, 96}, {&font_ter_14x28, 112},
+};
+
+static const struct {
+    const char *name;
+    const Step *steps;
+    int count;
+} g_families[] = {
+    { "IBM", g_ibm_steps, (int)(sizeof g_ibm_steps / sizeof g_ibm_steps[0]) },
+    { "Terminus", g_terminus_steps, (int)(sizeof g_terminus_steps / sizeof g_terminus_steps[0]) },
+};
+#define FAMILY_COUNT ((int)(sizeof g_families / sizeof g_families[0]))
+
+static int g_family;
 static int g_step = 1;
+static Atlas g_atlas;          /* for g_atlas_step, made when first drawn */
+static const Step *g_atlas_step;
 static const char *g_capture_path;
 
 /* CRT effect: the frame is drawn into g_frame, then composed onto the window
@@ -69,67 +77,114 @@ static SDL_Vertex *g_verts;
 static int *g_index;
 static int g_nverts, g_nindex, g_cap_quads;
 
-static void atlas_set(uint8_t *px, int tex_w, const Font *f, int slot, int x, int y)
+static bool step_sharp(const Step *st)
 {
-    int sx = (slot % ATLAS_COLS) * f->width + x;
-    int sy = (slot / ATLAS_COLS) * f->height + y;
-    px[((size_t)sy * (size_t)tex_w + (size_t)sx) * 4 + 3] = 255;
+    return st->height % st->font->height == 0;
 }
 
-static bool build_atlas(Atlas *a, const Font *f)
+static int step_width(const Step *st)
 {
+    return (st->font->width * st->height + st->font->height / 2) / st->font->height;
+}
+
+/* Draws a glyph (fw x fh pixels, 1 = set) into an atlas slot. When the slot is a different
+ * size, each of its pixels gets the share of its area that the glyph covers. */
+static void atlas_draw(uint8_t *px, const Atlas *a, int slot, const uint8_t *glyph)
+{
+    int fw = a->font->width, fh = a->font->height, tw = a->tile_w, th = a->tile_h;
+    int ox = (slot % ATLAS_COLS) * tw, oy = (slot / ATLAS_COLS) * th;
+    for (int y = 0; y < th; y++)
+        for (int x = 0; x < tw; x++) {
+            /* in units of 1/tw and 1/th of a font pixel, so all of this is exact */
+            int x0 = x * fw, x1 = x0 + fw, y0 = y * fh, y1 = y0 + fh, sum = 0;
+            for (int gy = y0 / th; gy * th < y1; gy++)
+                for (int gx = x0 / tw; gx * tw < x1; gx++) {
+                    if (!glyph[gy * fw + gx])
+                        continue;
+                    int l = gx * tw > x0 ? gx * tw : x0, r = (gx + 1) * tw < x1 ? (gx + 1) * tw : x1;
+                    int t = gy * th > y0 ? gy * th : y0, b = (gy + 1) * th < y1 ? (gy + 1) * th : y1;
+                    sum += (r - l) * (b - t);
+                }
+            px[((size_t)(oy + y) * (size_t)a->tex_w + (size_t)(ox + x)) * 4 + 3] =
+                (uint8_t)((sum * 255 + fw * fh / 2) / (fw * fh));
+        }
+}
+
+static bool build_atlas(Atlas *a, const Step *st)
+{
+    const Font *f = st->font;
     int slots = f->count + SLOT_FIRST;
     int rows = (slots + ATLAS_COLS - 1) / ATLAS_COLS;
-    int w = ATLAS_COLS * f->width, h = rows * f->height;
+    a->font = f;
+    a->tile_w = step_sharp(st) ? f->width : step_width(st);
+    a->tile_h = step_sharp(st) ? f->height : st->height;
+    a->tex_w = ATLAS_COLS * a->tile_w;
+    a->tex_h = rows * a->tile_h;
 
-    uint8_t *px = calloc((size_t)w * (size_t)h, 4);
-    if (!px)
+    size_t npx = (size_t)a->tex_w * (size_t)a->tex_h;
+    uint8_t *px = calloc(npx, 4);
+    uint8_t *glyph = malloc((size_t)f->width * (size_t)f->height);
+    if (!px || !glyph) {
+        free(px);
+        free(glyph);
         return false;
-    for (size_t i = 0; i < (size_t)w * (size_t)h; i++)
+    }
+    for (size_t i = 0; i < npx; i++)
         px[i * 4 + 0] = px[i * 4 + 1] = px[i * 4 + 2] = 255;
-
-    for (int y = 0; y < f->height; y++)
-        for (int x = 0; x < f->width; x++)
-            atlas_set(px, w, f, SLOT_SOLID, x, y);
 
     /* missing glyph: a small hollow box */
     int top = 2, bottom = f->height - 4, left = 1, right = f->width - 2;
-    for (int y = top; y <= bottom; y++)
-        for (int x = left; x <= right; x++)
-            if (y == top || y == bottom || x == left || x == right)
-                atlas_set(px, w, f, SLOT_MISSING, x, y);
-
-    for (int g = 0; g < f->count; g++)
+    for (int slot = 0; slot < slots; slot++) {
         for (int y = 0; y < f->height; y++)
-            for (int x = 0; x < f->width; x++)
-                if (font_pixel(f, g, x, y))
-                    atlas_set(px, w, f, SLOT_FIRST + g, x, y);
+            for (int x = 0; x < f->width; x++) {
+                bool on;
+                if (slot == SLOT_SOLID)
+                    on = true;
+                else if (slot == SLOT_MISSING)
+                    on = y >= top && y <= bottom && x >= left && x <= right &&
+                         (y == top || y == bottom || x == left || x == right);
+                else
+                    on = font_pixel(f, slot - SLOT_FIRST, x, y);
+                glyph[y * f->width + x] = on;
+            }
+        atlas_draw(px, a, slot, glyph);
+    }
+    free(glyph);
 
-    SDL_Texture *t = SDL_CreateTexture(sdl_renderer(), SDL_PIXELFORMAT_RGBA32,
-                                       SDL_TEXTUREACCESS_STATIC, w, h);
-    if (!t) {
+    a->tex = SDL_CreateTexture(sdl_renderer(), SDL_PIXELFORMAT_RGBA32,
+                               SDL_TEXTUREACCESS_STATIC, a->tex_w, a->tex_h);
+    if (!a->tex) {
         SDL_Log("Creating font atlas failed: %s", SDL_GetError());
         free(px);
         return false;
     }
-    SDL_UpdateTexture(t, NULL, px, w * 4);
-    SDL_SetTextureBlendMode(t, SDL_BLENDMODE_BLEND);
-    SDL_SetTextureScaleMode(t, SDL_SCALEMODE_NEAREST);
+    SDL_UpdateTexture(a->tex, NULL, px, a->tex_w * 4);
+    SDL_SetTextureBlendMode(a->tex, SDL_BLENDMODE_BLEND);
+    SDL_SetTextureScaleMode(a->tex, SDL_SCALEMODE_NEAREST);
     free(px);
-
-    a->font = f;
-    a->tex = t;
-    a->tex_w = w;
-    a->tex_h = h;
     return true;
+}
+
+/* The atlas for the current size. If making it fails, the previous one stays in use
+ * (stretched), or NULL if there is none. */
+static const Atlas *current_atlas(void)
+{
+    const Step *st = &g_families[g_family].steps[g_step];
+    if (g_atlas_step != st) {
+        Atlas a = { 0 };
+        if (build_atlas(&a, st)) {
+            if (g_atlas.tex)
+                SDL_DestroyTexture(g_atlas.tex);
+            g_atlas = a;
+            g_atlas_step = st;
+        }
+    }
+    return g_atlas.tex ? &g_atlas : NULL;
 }
 
 bool render_init(void)
 {
-    for (int i = 0; i < FONT_COUNT; i++)
-        if (!build_atlas(&g_atlas[i], g_fonts[i]))
-            return false;
-    return true;
+    return current_atlas() != NULL;
 }
 
 static void crt_free_targets(void)
@@ -145,11 +200,10 @@ static void crt_free_targets(void)
 
 void render_shutdown(void)
 {
-    for (int i = 0; i < FONT_COUNT; i++) {
-        if (g_atlas[i].tex)
-            SDL_DestroyTexture(g_atlas[i].tex);
-        g_atlas[i].tex = NULL;
-    }
+    if (g_atlas.tex)
+        SDL_DestroyTexture(g_atlas.tex);
+    g_atlas = (Atlas){ 0 };
+    g_atlas_step = NULL;
     crt_free_targets();
     if (g_vignette)
         SDL_DestroyTexture(g_vignette);
@@ -164,9 +218,36 @@ void render_shutdown(void)
     g_cap_quads = 0;
 }
 
-int render_step_count(void)
+int render_font_count(void)
 {
-    return STEP_COUNT;
+    return FAMILY_COUNT;
+}
+
+int render_font(void)
+{
+    return g_family;
+}
+
+const char *render_font_name(int font)
+{
+    return font >= 0 && font < FAMILY_COUNT ? g_families[font].name : "";
+}
+
+void render_set_font(int font)
+{
+    if (font < 0 || font >= FAMILY_COUNT || font == g_family)
+        return;
+    int height = render_step_height(g_step);
+    g_family = font;
+    g_step = render_step_for_height(height);
+}
+
+int render_font_by_name(const char *name)
+{
+    for (int i = 0; i < FAMILY_COUNT; i++)
+        if (SDL_strcasecmp(g_families[i].name, name) == 0)
+            return i;
+    return 0;
 }
 
 int render_step(void)
@@ -176,22 +257,19 @@ int render_step(void)
 
 void render_set_step(int step)
 {
-    if (step < 0)
-        step = 0;
-    if (step >= STEP_COUNT)
-        step = STEP_COUNT - 1;
-    g_step = step;
+    int n = g_families[g_family].count;
+    g_step = step < 0 ? 0 : step >= n ? n - 1 : step;
 }
 
 int render_default_step(float display_scale)
 {
     float target = 16.0f * display_scale;
-    int best = 1;
+    int best = 0;
     float best_diff = 1e9f;
-    for (int i = 0; i < STEP_COUNT; i++) {
-        float hgt = (float)(g_fonts[g_steps[i].atlas]->height * g_steps[i].scale);
-        float diff = hgt > target ? hgt - target : target - hgt;
-        if (diff < best_diff) {
+    for (int i = 0; i < g_families[g_family].count; i++) {
+        const Step *st = &g_families[g_family].steps[i];
+        float diff = (float)st->height > target ? (float)st->height - target : target - (float)st->height;
+        if (step_sharp(st) && diff < best_diff) {
             best_diff = diff;
             best = i;
         }
@@ -201,38 +279,27 @@ int render_default_step(float display_scale)
 
 int render_step_height(int step)
 {
-    if (step < 0 || step >= STEP_COUNT)
+    if (step < 0 || step >= g_families[g_family].count)
         return 0;
-    return g_fonts[g_steps[step].atlas]->height * g_steps[step].scale;
+    return g_families[g_family].steps[step].height;
 }
 
 int render_step_for_height(int height)
 {
     if (height <= 0)
         return -1;
-    int best = 0; /* the nearest step: the value may be typed by hand */
-    for (int i = 1; i < STEP_COUNT; i++)
+    int best = 0; /* the nearest step: the value may be typed by hand, or from another font */
+    for (int i = 1; i < g_families[g_family].count; i++)
         if (abs(render_step_height(i) - height) < abs(render_step_height(best) - height))
             best = i;
     return best;
 }
 
-const char *render_step_name(int step)
-{
-    static char buf[48];
-    if (step < 0 || step >= STEP_COUNT)
-        return "";
-    const Font *f = g_fonts[g_steps[step].atlas];
-    snprintf(buf, sizeof buf, "%s x%d (%d px)", f->name, g_steps[step].scale,
-             f->height * g_steps[step].scale);
-    return buf;
-}
-
 void render_cell_size(int *w, int *h)
 {
-    const Step *st = &g_steps[g_step];
-    *w = g_fonts[st->atlas]->width * st->scale;
-    *h = g_fonts[st->atlas]->height * st->scale;
+    const Step *st = &g_families[g_family].steps[g_step];
+    *w = step_width(st);
+    *h = st->height;
 }
 
 static bool reserve(int quads)
@@ -266,15 +333,14 @@ static SDL_FColor to_fcolor(uint32_t rgb)
 }
 
 /* Adds a quad at pixel rect (x, y, w, h) showing atlas slot `slot`
- * (sub-rectangle sx..sx+sw, sy..sy+sh in font pixels). */
+ * (the whole glyph cell). */
 static void add_quad(const Atlas *a, float x, float y, float w, float h, int slot,
-                     float sx, float sy, float sw, float sh, uint32_t rgb)
+                     uint32_t rgb)
 {
-    const Font *f = a->font;
-    float u0 = ((float)((slot % ATLAS_COLS) * f->width) + sx) / (float)a->tex_w;
-    float v0 = ((float)((slot / ATLAS_COLS) * f->height) + sy) / (float)a->tex_h;
-    float u1 = u0 + sw / (float)a->tex_w;
-    float v1 = v0 + sh / (float)a->tex_h;
+    float u0 = (float)((slot % ATLAS_COLS) * a->tile_w) / (float)a->tex_w;
+    float v0 = (float)((slot / ATLAS_COLS) * a->tile_h) / (float)a->tex_h;
+    float u1 = u0 + (float)a->tile_w / (float)a->tex_w;
+    float v1 = v0 + (float)a->tile_h / (float)a->tex_h;
     SDL_FColor c = to_fcolor(rgb);
 
     SDL_Vertex *v = &g_verts[g_nverts];
@@ -295,22 +361,19 @@ static void add_quad(const Atlas *a, float x, float y, float w, float h, int slo
     g_nindex += 6;
 }
 
-/* DOS underscore cursor: like the BIOS default (scanlines 13-14 of a 16-line
- * VGA cell), two font rows with one blank row below. In overwrite mode a lower
- * half block, as in Turbo. Drawn in the cell's text color. */
-static void add_cursor(const Atlas *a, const Screen *s, int x, int y, int cw, int ch, int scale)
+/* DOS underscore cursor: like the BIOS default (scanlines 13-14 of a 16-line VGA cell),
+ * an eighth of the cell high with a small gap below. In overwrite mode a lower half
+ * block, as in Turbo. Drawn in the cell's text color. */
+static void add_cursor(const Atlas *a, const Screen *s, int x, int y, int cw, int ch)
 {
-    const Font *f = a->font;
     const Cell *c = &s->cells[y * s->cols + x];
-    float fw = (float)f->width;
-    if (s->cursor_block) {
-        float top = (float)(y * ch + (f->height / 2) * scale);
-        add_quad(a, (float)(x * cw), top, (float)cw, (float)((f->height - f->height / 2) * scale),
-                 SLOT_SOLID, 0, 0, fw, 2, c->fg);
-    } else {
-        float top = (float)(y * ch + (f->height - 3) * scale);
-        add_quad(a, (float)(x * cw), top, (float)cw, 2.0f * (float)scale, SLOT_SOLID, 0, 0, fw, 2, c->fg);
+    int top = ch / 2, h = ch - ch / 2;
+    if (!s->cursor_block) {
+        int gap = ch / 16 > 1 ? ch / 16 : 1;
+        h = ch / 8 > 2 ? ch / 8 : 2;
+        top = ch - gap - h;
     }
+    add_quad(a, (float)(x * cw), (float)(y * ch + top), (float)cw, (float)h, SLOT_SOLID, c->fg);
 }
 
 void render_set_crt(bool on)
@@ -419,10 +482,9 @@ static void crt_compose(SDL_Renderer *r, int w, int h, int scale)
 void render_screen(const Screen *s, uint32_t clear_rgb)
 {
     SDL_Renderer *r = sdl_renderer();
-    const Step *st = &g_steps[g_step];
-    const Atlas *a = &g_atlas[st->atlas];
-    const Font *f = a->font;
-    int cw = f->width * st->scale, ch = f->height * st->scale;
+    const Atlas *a = current_atlas();
+    int cw, ch;
+    render_cell_size(&cw, &ch);
 
     int out_w = 0, out_h = 0;
     bool crt = false;
@@ -435,21 +497,25 @@ void render_screen(const Screen *s, uint32_t clear_rgb)
     SDL_RenderClear(r);
 
     /* worst case per cell: background, glyph, bold copy, extra cursor; plus the cursor */
-    if (!s->cells || !reserve(s->cols * s->rows * 4 + 1)) {
+    if (!a || !s->cells || !reserve(s->cols * s->rows * 4 + 1)) {
         if (crt)
             SDL_SetRenderTarget(r, NULL);
         SDL_RenderPresent(r);
         return;
     }
     g_nverts = g_nindex = 0;
-    float fw = (float)f->width, fh = (float)f->height;
+    const Font *f = a->font;
+    int scale = (ch + f->height / 2) / f->height; /* window pixels per font pixel, about */
+    if (scale < 1)
+        scale = 1;
+    int bold = f->height >= 24 ? 2 * scale : scale; /* the big fonts have thicker strokes */
 
     for (int y = 0; y < s->rows; y++)
         for (int x = 0; x < s->cols; x++) {
             const Cell *c = &s->cells[y * s->cols + x];
             if (c->bg != clear_rgb)
                 add_quad(a, (float)(x * cw), (float)(y * ch), (float)cw, (float)ch,
-                         SLOT_SOLID, 0, 0, fw, fh, c->bg);
+                         SLOT_SOLID, c->bg);
         }
 
     for (int y = 0; y < s->rows; y++)
@@ -460,25 +526,25 @@ void render_screen(const Screen *s, uint32_t clear_rgb)
             int g = font_glyph_index(f, c->ch);
             int slot = g >= 0 ? SLOT_FIRST + g : SLOT_MISSING;
             float px = (float)(x * cw), py = (float)(y * ch);
-            add_quad(a, px, py, (float)cw, (float)ch, slot, 0, 0, fw, fh, c->fg);
-            if (c->attr & ATTR_BOLD) /* fake bold: same glyph one font-pixel right */
-                add_quad(a, px + (float)st->scale, py, (float)cw, (float)ch, slot, 0, 0, fw, fh, c->fg);
+            add_quad(a, px, py, (float)cw, (float)ch, slot, c->fg);
+            if (c->attr & ATTR_BOLD) /* fake bold: the same glyph again, a bit right */
+                add_quad(a, px + (float)bold, py, (float)cw, (float)ch, slot, c->fg);
         }
 
     if (s->cursor_visible) {
         if (s->cursor_x >= 0 && s->cursor_x < s->cols && s->cursor_y >= 0 && s->cursor_y < s->rows)
-            add_cursor(a, s, s->cursor_x, s->cursor_y, cw, ch, st->scale);
+            add_cursor(a, s, s->cursor_x, s->cursor_y, cw, ch);
         /* extra cursors (multi-cursor editing) blink together with the main one */
         for (int y = 0; y < s->rows; y++)
             for (int x = 0; x < s->cols; x++)
                 if (s->cells[y * s->cols + x].attr & ATTR_CURSOR)
-                    add_cursor(a, s, x, y, cw, ch, st->scale);
+                    add_cursor(a, s, x, y, cw, ch);
     }
 
     if (g_nindex > 0)
         SDL_RenderGeometry(r, a->tex, g_verts, g_nverts, g_index, g_nindex);
     if (crt)
-        crt_compose(r, out_w, out_h, st->scale);
+        crt_compose(r, out_w, out_h, scale);
 
     if (g_capture_path) {
         SDL_Surface *shot = SDL_RenderReadPixels(r, NULL);

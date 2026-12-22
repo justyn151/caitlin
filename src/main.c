@@ -62,6 +62,7 @@ int main(int argc, char **argv)
 
     Settings settings;
     settings_load(&settings);
+    render_set_font(render_font_by_name(settings.font));
     int step = settings.font_height ? render_step_for_height(settings.font_height) : -1;
     render_set_step(step >= 0 ? step : render_default_step(plat_display_scale()));
 
