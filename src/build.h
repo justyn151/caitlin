@@ -15,7 +15,8 @@ typedef struct {
 } BuildLoc;
 
 /* Finds a "file:line:col: error: ..." location in one line of compiler, make
- * or linker output. Understands gcc/clang, "In file included from" and make. */
+ * or linker output. Understands gcc/clang, "In file included from", make and
+ * Python tracebacks. */
 bool build_parse(const char *line, BuildLoc *loc);
 
 /* "make[1]: Entering directory '/x/y'": returns 1 (entering) or -1 (leaving)

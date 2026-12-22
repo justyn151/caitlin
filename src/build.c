@@ -43,6 +43,21 @@ bool build_parse(const char *line, BuildLoc *loc)
     const char *p = line;
     while (*p == ' ' || *p == '\t')
         p++;
+
+    /* a Python traceback frame or syntax error: File "x.py", line 12, in f */
+    if (starts_with(p, "File \"")) {
+        const char *name = p + 6, *q = strchr(name, '"');
+        if (q && q > name && *name != '<' && starts_with(q, "\", line ") && isdigit((unsigned char)q[8])) {
+            loc->file = (size_t)(name - line);
+            loc->file_len = (size_t)(q - name);
+            loc->line = strtol(q + 8, NULL, 10);
+            loc->col = 0;
+            loc->kind = LOC_INFO;
+            return loc->line > 0;
+        }
+        return false;
+    }
+
     bool included = false; /* "In file included from a.c:3:" and its "from b.h:5," */
     if (starts_with(p, "In file included from ")) {
         p += strlen("In file included from ");

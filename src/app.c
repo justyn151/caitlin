@@ -100,7 +100,10 @@ static struct {
     bool blink;         /* settings: the cursor blinks */
     bool autocomplete;  /* settings: the completion list opens by itself */
     bool restore_session; /* settings: reopen a folder's files */
+    bool trim_whitespace; /* settings: drop spaces at line ends when saving */
+    bool final_newline; /* settings: end files with a line break when saving */
     bool quit;          /* the Quit command was chosen */
+    char note[96];      /* a short message in the focused pane's bottom border, until the next key */
 
     /* find bar */
     struct {
@@ -120,7 +123,7 @@ static struct {
 
     const Theme *theme;
     bool line_numbers;
-    float wheel_acc;
+    float wheel_acc, wheel_acc_x;
     char *line_clip;    /* clipboard text of the last whole-line copy (no selection) */
 
     char *line;         /* scratch copy of one line */
@@ -135,7 +138,7 @@ enum { MARK_SEL = 1, MARK_MATCH = 2, MARK_BRACKET = 4 };
 /* The output panel under the panes: what F9 (build) and Ctrl+F9 (run) print. */
 #define OUT_MAX_LINES 20000
 #define OUT_MAX_DIRS  16
-enum { OUT_IDLE, OUT_BUILD, OUT_RUN };
+enum { OUT_IDLE, OUT_BUILD, OUT_RUN, OUT_SEARCH };
 enum { OUTK_CMD = 100, OUTK_DONE, OUTK_FAIL }; /* line kinds besides LOC_* */
 
 typedef struct {
@@ -153,6 +156,7 @@ static struct {
     int n, cap;
     int sel, top, left; /* sel -1 = none */
     bool tail;          /* keep the newest line in view */
+    bool sel_pending;   /* the selected line was not visited yet: F8 goes there first */
     bool follow;        /* scroll to the selection at the next draw */
 
     Proc *proc;
@@ -522,7 +526,7 @@ static size_t indent_end(Doc *d, size_t line)
 #define MATCH_MAX_LINES 5000 /* how far bracket matching looks */
 
 /* A line with its syntax roles, for bracket scanning (own scratch: callers may
- * be using A.line). roles is NULL for files that aren't C. */
+ * be using A.line). roles is NULL for plain text. */
 static struct {
     char *text;
     uint8_t *roles;
@@ -550,8 +554,8 @@ static bool load_line(Doc *d, size_t line, size_t *len, const uint8_t **roles)
     buf_copy(&d->buf, start, n, M.text);
     *len = n;
     *roles = NULL;
-    if (d->is_c) {
-        syntax_c_line(M.text, (int)n, doc_syn_state(d, line), M.roles);
+    if (d->lang) {
+        syntax_line(d->lang, M.text, (int)n, doc_syn_state(d, line), M.roles);
         *roles = M.roles;
     }
     return true;
@@ -897,9 +901,78 @@ static void open_in_pane(int pane, int doc)
 static void reload_settings(void);
 static bool is_settings_file(const char *path);
 
+/* A view of d (for the cursors an undo step remembers), or NULL. */
+static Tab *view_of(Doc *d)
+{
+    for (int p = 0; p < MAX_PANES; p++)
+        for (int i = 0; i < A.panes[p].ntabs; i++)
+            if (A.docs[A.panes[p].tabs[i].doc] == d)
+                return &A.panes[p].tabs[i];
+    return NULL;
+}
+
+static bool is_markdown(const char *path)
+{
+    const char *dot = strrchr(path, '.');
+    return dot && (strcmp(dot, ".md") == 0 || strcmp(dot, ".markdown") == 0);
+}
+
+/* Removes spaces and tabs at the ends of lines (trim) and adds a line break
+ * at the end of the file (final_nl), as one undo step. Does nothing, and leaves
+ * redo alone, when there is nothing to change. Returns the number of lines trimmed. */
+static int tidy_doc(Doc *d, bool trim, bool final_nl)
+{
+    size_t len = buf_len(&d->buf);
+    bool add_nl = final_nl && len > 0 && buf_at(&d->buf, len - 1) != '\n';
+    size_t *cut = NULL; /* pairs: start, length */
+    size_t ncut = 0, cap = 0;
+    if (trim && len > 0) {
+        const char *text = buf_contiguous(&d->buf);
+        for (size_t i = 0; i <= len; i++) {
+            if (i < len && text[i] != '\n')
+                continue;
+            size_t j = i;
+            while (j > 0 && (text[j - 1] == ' ' || text[j - 1] == '\t'))
+                j--;
+            if (j == i)
+                continue;
+            if (ncut == cap) {
+                size_t nc = cap ? cap * 2 : 64;
+                size_t *v = realloc(cut, nc * 2 * sizeof *v);
+                if (!v)
+                    break;
+                cut = v;
+                cap = nc;
+            }
+            cut[2 * ncut] = j;
+            cut[2 * ncut + 1] = i - j;
+            ncut++;
+        }
+    }
+    if (ncut == 0 && !add_nl) {
+        free(cut);
+        return 0;
+    }
+    Tab *t = view_of(d);
+    Sel *before = t ? sels_of(t) : NULL;
+    doc_begin(d, EDIT_OTHER, before, before ? t->ncurs : 0, plat_ticks_ms());
+    if (add_nl)
+        doc_replace(d, len, 0, "\n", 1);
+    for (size_t k = ncut; k-- > 0;) /* from the end, so earlier offsets stay valid */
+        doc_replace(d, cut[2 * k], cut[2 * k + 1], NULL, 0);
+    Sel *after = t ? sels_of(t) : NULL;
+    doc_end(d, after, after ? t->ncurs : 0);
+    free(after);
+    free(before);
+    free(cut);
+    return (int)ncut;
+}
+
 static bool save_doc(Doc *d)
 {
     char err[512];
+    if (A.trim_whitespace || A.final_newline)
+        tidy_doc(d, A.trim_whitespace && !is_markdown(d->path), A.final_newline);
     if (doc_save(d, err, sizeof err)) {
         for (int i = 0; i < MAX_DOCS; i++)
             if (A.docs[i] == d)
@@ -967,7 +1040,9 @@ typedef struct {
 } Edit;
 
 typedef void (*EditFn)(Tab *t, Cur *c, int index, Edit *e, void *ctx);
-static bool dedent_close_brace(Doc *d, Cur *c, Edit *e);
+static bool dedent_close_brace(Doc *d, Cur *c, Edit *e, char close);
+static bool py_dedent_colon(Doc *d, Cur *c, Edit *e);
+static bool line_blank(Doc *d, size_t line);
 
 /* Runs one edit per cursor as a single undo step. Edits are applied from the
  * last cursor to the first so earlier positions stay valid. */
@@ -1029,7 +1104,13 @@ static void type_fn(Tab *t, Cur *c, int i, Edit *e, void *ctx)
     e->end = cur_max(c);
     e->text = tc->s;
     e->n = tc->n;
-    if (tc->n == 1 && tc->s[0] == '}' && cur_empty(c) && !A.overwrite && dedent_close_brace(d, c, e))
+    /* a closing brace (Python: any bracket) typed alone lines up with its opening line */
+    char ch = tc->n == 1 ? tc->s[0] : 0;
+    if ((ch == '}' || (d->lang == LANG_PYTHON && (ch == ')' || ch == ']'))) && cur_empty(c) && !A.overwrite &&
+        dedent_close_brace(d, c, e, ch))
+        return;
+    if (tc->n == 1 && tc->s[0] == ':' && d->lang == LANG_PYTHON && cur_empty(c) && !A.overwrite &&
+        py_dedent_colon(d, c, e))
         return;
     if (A.overwrite && cur_empty(c)) {
         /* replace as many characters as are typed, but never the line break */
@@ -1092,8 +1173,27 @@ static void delete_chars(Tab *t, bool forward, bool word)
     apply_edits(t, any_sel || word ? EDIT_OTHER : EDIT_DELETE, del_fn, &dc);
 }
 
+/* Python: a statement after which the block ends (the next line goes one level out). */
+static bool py_block_ends(Doc *d, size_t from, size_t to)
+{
+    static const char *words[] = { "return", "pass", "break", "continue", "raise" };
+    for (size_t i = 0; i < sizeof words / sizeof *words; i++) {
+        size_t n = strlen(words[i]);
+        if (to - from < n)
+            continue;
+        size_t k = 0;
+        while (k < n && buf_at(&d->buf, from + k) == words[i][k])
+            k++;
+        char next = from + n < to ? buf_at(&d->buf, from + n) : ' ';
+        if (k == n && next != '_' && !isalnum((unsigned char)next))
+            return true;
+    }
+    return false;
+}
+
 /* Enter: new line that keeps the current line's indentation, one level deeper
- * after `{`. Between `{` and `}` the `}` goes to its own line below. */
+ * after `{` (Python: after `:` or an open bracket; one level out after return,
+ * pass, break...). Between `{` and `}` the `}` goes to its own line below. */
 static void enter_fn(Tab *t, Cur *c, int i, Edit *e, void *ctx)
 {
     (void)i;
@@ -1108,18 +1208,37 @@ static void enter_fn(Tab *t, Cur *c, int i, Edit *e, void *ctx)
         ind = e->start;
     size_t n = ind - start;
 
-    /* last character before the cursor, ignoring spaces */
+    /* last character before the cursor, ignoring spaces (and in Python, comments) */
     size_t p = e->start;
     while (p > start && (buf_at(&d->buf, p - 1) == ' ' || buf_at(&d->buf, p - 1) == '\t'))
         p--;
-    bool after_open = p > start && buf_at(&d->buf, p - 1) == '{';
-    bool before_close = after_open && e->end < buf_len(&d->buf) && buf_at(&d->buf, e->end) == '}';
+    size_t un;
+    const char *unit = indent_unit(d, &un);
+    char last = p > start ? buf_at(&d->buf, p - 1) : 0;
+    bool deeper = last == '{', after_open = last == '{';
+    char close = '}';
+    if (d->lang == LANG_PYTHON) {
+        size_t len;
+        const uint8_t *roles;
+        if (load_line(d, line, &len, &roles) && roles) {
+            size_t q = e->start - start;
+            while (q > 0 && (M.text[q - 1] == ' ' || M.text[q - 1] == '\t' || roles[q - 1] == SYN_COMMENT))
+                q--;
+            last = q > 0 && roles[q - 1] != SYN_STRING ? M.text[q - 1] : 0;
+        }
+        const char *opens = "([{", *closes = ")]}";
+        const char *o = last ? strchr(opens, last) : NULL;
+        after_open = o != NULL;
+        close = o ? closes[o - opens] : 0;
+        deeper = last == ':' || after_open;
+        if (!deeper && n >= un && py_block_ends(d, ind, p))
+            n -= un;
+    }
+    bool before_close = after_open && e->end < buf_len(&d->buf) && buf_at(&d->buf, e->end) == close;
     if (after_open)
         e->start = p; /* drop spaces left at the end of the line */
 
-    size_t un;
-    const char *unit = indent_unit(d, &un);
-    size_t total = 1 + n + (after_open ? un : 0) + (before_close ? 1 + n : 0);
+    size_t total = 1 + n + (deeper ? un : 0) + (before_close ? 1 + n : 0);
     e->owned = malloc(total);
     if (!e->owned)
         return;
@@ -1127,7 +1246,7 @@ static void enter_fn(Tab *t, Cur *c, int i, Edit *e, void *ctx)
     *o++ = '\n';
     buf_copy(&d->buf, start, n, o);
     o += n;
-    if (after_open) {
+    if (deeper) {
         memcpy(o, unit, un);
         o += un;
     }
@@ -1142,15 +1261,17 @@ static void enter_fn(Tab *t, Cur *c, int i, Edit *e, void *ctx)
     e->n = total;
 }
 
-/* Typing `}` on a line that is blank before the cursor lines it up with its `{`. */
-static bool dedent_close_brace(Doc *d, Cur *c, Edit *e)
+/* Typing a closing bracket (`}`, or in Python also `)` `]`) on a line that is blank
+ * before the cursor lines it up with the line of its opening bracket. */
+static bool dedent_close_brace(Doc *d, Cur *c, Edit *e, char close)
 {
     size_t line = buf_line_of(&d->buf, c->head);
     size_t ls = buf_line_start(&d->buf, line);
     if (c->head == ls || indent_end(d, line) < c->head)
         return false;
     size_t open;
-    if (!scan_bracket(d, c->head - 1, false, '}', '{', &open))
+    char opener = close == ')' ? '(' : close == ']' ? '[' : '{';
+    if (!scan_bracket(d, c->head - 1, false, close, opener, &open))
         return false;
     size_t ostart;
     size_t n = line_indent(d, buf_line_of(&d->buf, open), &ostart);
@@ -1158,11 +1279,66 @@ static bool dedent_close_brace(Doc *d, Cur *c, Edit *e)
     if (!e->owned)
         return false;
     buf_copy(&d->buf, ostart, n, e->owned);
-    e->owned[n] = '}';
+    e->owned[n] = close;
     e->start = ls;
     e->end = c->head;
     e->text = e->owned;
     e->n = n + 1;
+    return true;
+}
+
+/* Python: typing the `:` of else, elif, except or finally while the line is still
+ * indented like the block above moves it one level out, to its `if` or `try`. */
+static bool py_dedent_colon(Doc *d, Cur *c, Edit *e)
+{
+    size_t line = buf_line_of(&d->buf, c->head);
+    size_t ls = buf_line_start(&d->buf, line), ind = indent_end(d, line);
+    if (line == 0 || ind >= c->head || ind == ls)
+        return false;
+    size_t wn = c->head - ind; /* the text before the cursor, after the indentation */
+    char w[16];
+    if (wn >= sizeof w)
+        wn = sizeof w - 1;
+    buf_copy(&d->buf, ind, wn, w);
+    w[wn] = '\0';
+    while (wn > 0 && w[wn - 1] == ' ')
+        w[--wn] = '\0';
+    bool kw = strcmp(w, "else") == 0 || strcmp(w, "finally") == 0 || strcmp(w, "except") == 0 ||
+              strncmp(w, "elif ", 5) == 0 || strncmp(w, "except ", 7) == 0 || strncmp(w, "elif(", 5) == 0;
+    if (!kw)
+        return false;
+
+    /* the line above with text in it: the block's last line, not its header */
+    size_t pl = line;
+    while (pl > 0 && line_blank(d, pl - 1))
+        pl--;
+    if (pl == 0)
+        return false;
+    pl--;
+    size_t pe = buf_line_end(&d->buf, pl);
+    while (pe > buf_line_start(&d->buf, pl) && (buf_at(&d->buf, pe - 1) == ' ' || buf_at(&d->buf, pe - 1) == '\t'))
+        pe--;
+    if (pe > buf_line_start(&d->buf, pl) && buf_at(&d->buf, pe - 1) == ':')
+        return false;
+    if (col_of(d, ind) < col_of(d, indent_end(d, pl)))
+        return false; /* already out of the block */
+
+    size_t un;
+    indent_unit(d, &un);
+    size_t n = ind - ls;
+    if (n < un)
+        return false;
+    size_t rest = c->head - ind, keep = n - un;
+    e->owned = malloc(keep + rest + 1);
+    if (!e->owned)
+        return false;
+    buf_copy(&d->buf, ls, keep, e->owned);
+    buf_copy(&d->buf, ind, rest, e->owned + keep);
+    e->owned[keep + rest] = ':';
+    e->start = ls;
+    e->end = c->head;
+    e->text = e->owned;
+    e->n = keep + rest + 1;
     return true;
 }
 
@@ -1293,6 +1469,190 @@ static void indent_lines(Tab *t, bool outdent)
         return;
     edit_lines(t, outdent ? outdent_line_fn : indent_line_fn, NULL, lines, n);
     free(lines);
+}
+
+/* ---- moving, duplicating and deleting whole lines ---- */
+
+typedef struct {
+    size_t a, b;        /* first and last line */
+    size_t start, end;  /* offsets: start of line a, end of line b (before its line break) */
+} LineBlock;
+
+/* The lines under the cursors as runs of neighbouring lines, ascending. */
+static LineBlock *cursor_blocks(Tab *t, int *count)
+{
+    Doc *d = tab_doc(t);
+    normalize(t);
+    size_t n, *lines = cursor_lines(t, &n);
+    if (!lines)
+        return NULL;
+    LineBlock *bl = malloc((n ? n : 1) * sizeof *bl);
+    int nb = 0;
+    for (size_t i = 0; bl && i < n; i++) {
+        if (nb > 0 && bl[nb - 1].b + 1 == lines[i])
+            bl[nb - 1].b = lines[i];
+        else
+            bl[nb++] = (LineBlock){ lines[i], lines[i], 0, 0 };
+    }
+    for (int i = 0; i < nb; i++) {
+        bl[i].start = buf_line_start(&d->buf, bl[i].a);
+        bl[i].end = buf_line_end(&d->buf, bl[i].b);
+    }
+    free(lines);
+    *count = nb;
+    return bl;
+}
+
+/* Puts the cursors at the given selections (same count and order as t->curs). */
+static void set_curs_from(Tab *t, const Sel *s)
+{
+    Doc *d = tab_doc(t);
+    size_t len = buf_len(&d->buf);
+    for (int i = 0; i < t->ncurs; i++) {
+        Cur *c = &t->curs[i];
+        c->head = s[i].head > len ? len : s[i].head;
+        c->anchor = s[i].anchor > len ? len : s[i].anchor;
+        c->goal = col_of(d, c->head);
+    }
+    normalize(t);
+    t->follow = true;
+}
+
+static void end_line_edit(Tab *t, Sel *before)
+{
+    Sel *after = sels_of(t);
+    doc_end(tab_doc(t), after, after ? t->ncurs : 0);
+    free(after);
+    free(before);
+    A.blink_epoch = plat_ticks_ms();
+}
+
+/* Ctrl+Alt+Shift+Up/Down: the lines under the cursors swap with the line above
+ * or below; the cursors and selections go with them. */
+static void move_lines(Tab *t, bool down)
+{
+    Doc *d = tab_doc(t);
+    int nb;
+    LineBlock *bl = cursor_blocks(t, &nb);
+    Sel *before = bl ? sels_of(t) : NULL, *moved = before ? sels_of(t) : NULL;
+    size_t nlines = buf_line_count(&d->buf);
+    if (!moved || nb == 0 || (down ? bl[nb - 1].b + 1 >= nlines : bl[0].a == 0)) {
+        free(bl);
+        free(before);
+        free(moved);
+        return;
+    }
+    doc_begin(d, EDIT_OTHER, before, t->ncurs, plat_ticks_ms());
+    for (int i = 0; i < nb; i++) {
+        size_t other = down ? bl[i].b + 1 : bl[i].a - 1;
+        size_t os = buf_line_start(&d->buf, other), oe = buf_line_end(&d->buf, other);
+        size_t nblk = bl[i].end - bl[i].start, noth = oe - os, total = nblk + 1 + noth;
+        size_t from = down ? bl[i].start : os;
+        char *tmp = malloc(total);
+        if (!tmp)
+            continue;
+        /* the swap keeps the length, so the other blocks' offsets stay valid */
+        if (down) {
+            buf_copy(&d->buf, os, noth, tmp);
+            tmp[noth] = '\n';
+            buf_copy(&d->buf, bl[i].start, nblk, tmp + noth + 1);
+        } else {
+            buf_copy(&d->buf, bl[i].start, nblk, tmp);
+            tmp[nblk] = '\n';
+            buf_copy(&d->buf, os, noth, tmp + nblk + 1);
+        }
+        doc_replace(d, from, total, tmp, total);
+        free(tmp);
+        /* the block's cursors move with it (a selection may end at the start of the next line) */
+        for (int k = 0; k < t->ncurs; k++) {
+            size_t *pp[2] = { &moved[k].head, &moved[k].anchor };
+            size_t orig[2] = { before[k].head, before[k].anchor };
+            for (int j = 0; j < 2; j++)
+                if (orig[j] >= bl[i].start && orig[j] <= bl[i].end + 1)
+                    *pp[j] = down ? orig[j] + noth + 1 : orig[j] - noth - 1;
+        }
+    }
+    set_curs_from(t, moved);
+    free(moved);
+    free(bl);
+    end_line_edit(t, before);
+}
+
+/* Ctrl+Shift+D: a copy of the lines under the cursors goes below them; the
+ * cursors move to the copy. */
+static void duplicate_lines(Tab *t)
+{
+    Doc *d = tab_doc(t);
+    int nb;
+    LineBlock *bl = cursor_blocks(t, &nb);
+    Sel *before = bl ? sels_of(t) : NULL, *moved = before ? sels_of(t) : NULL;
+    if (!moved || nb == 0) {
+        free(bl);
+        free(before);
+        free(moved);
+        return;
+    }
+    doc_begin(d, EDIT_OTHER, before, t->ncurs, plat_ticks_ms());
+    for (int i = nb - 1; i >= 0; i--) {
+        size_t nblk = bl[i].end - bl[i].start;
+        char *tmp = malloc(nblk + 1);
+        if (!tmp)
+            continue;
+        tmp[0] = '\n';
+        buf_copy(&d->buf, bl[i].start, nblk, tmp + 1);
+        doc_replace(d, bl[i].end, 0, tmp, nblk + 1);
+        free(tmp);
+        /* everything from this block on moves down by the copy */
+        for (int k = 0; k < t->ncurs; k++) {
+            if (before[k].head >= bl[i].start)
+                moved[k].head += nblk + 1;
+            if (before[k].anchor >= bl[i].start)
+                moved[k].anchor += nblk + 1;
+        }
+    }
+    set_curs_from(t, moved);
+    free(moved);
+    free(bl);
+    end_line_edit(t, before);
+}
+
+/* Ctrl+Shift+K: deletes the lines under the cursors; each cursor keeps its column. */
+static void delete_lines(Tab *t)
+{
+    Doc *d = tab_doc(t);
+    int nb;
+    LineBlock *bl = cursor_blocks(t, &nb);
+    Sel *before = bl ? sels_of(t) : NULL;
+    if (!before || nb == 0) {
+        free(bl);
+        free(before);
+        return;
+    }
+    int *goal = malloc((size_t)t->ncurs * sizeof *goal);
+    for (int k = 0; goal && k < t->ncurs; k++)
+        goal[k] = t->curs[k].goal;
+    doc_begin(d, EDIT_OTHER, before, t->ncurs, plat_ticks_ms());
+    size_t nlines = buf_line_count(&d->buf);
+    for (int i = nb - 1; i >= 0; i--) {
+        size_t s = bl[i].start, e = bl[i].end;
+        if (bl[i].b + 1 < nlines)
+            e = buf_line_start(&d->buf, bl[i].b + 1); /* with its line break */
+        else if (bl[i].a > 0)
+            s = buf_line_end(&d->buf, bl[i].a - 1); /* the last line: the break before it */
+        doc_replace(d, s, e - s, NULL, 0);
+    }
+    for (int k = 0; k < t->ncurs; k++) { /* the deletion left every cursor at a line start */
+        Cur *c = &t->curs[k];
+        size_t line = buf_line_of(&d->buf, c->head);
+        c->head = c->anchor = pos_at_col(d, line, goal ? goal[k] : 0);
+        if (goal)
+            c->goal = goal[k];
+    }
+    free(goal);
+    normalize(t);
+    t->follow = true;
+    free(bl);
+    end_line_edit(t, before);
 }
 
 /* Line comment marker for the document's language, or NULL. */
@@ -1904,6 +2264,14 @@ static const char *c_words[] = {
     "include", "define", "ifdef", "ifndef", "endif", "pragma", "undef", "elif",
 };
 
+static const char *py_words[] = {
+    "False", "None", "True", "and", "assert", "async", "await", "break", "class",
+    "continue", "def", "elif", "else", "except", "finally", "for", "from", "global",
+    "import", "lambda", "nonlocal", "not", "pass", "raise", "return", "while", "with",
+    "yield", "self", "print", "range", "len", "isinstance", "enumerate", "__init__",
+    "__name__", "__main__", "super", "staticmethod", "classmethod", "property",
+};
+
 typedef struct {
     char *word;
     char *detail;       /* type, prototype or value; NULL for plain words */
@@ -1947,7 +2315,7 @@ static size_t word_start_before(Doc *d, size_t pos)
 /* Is the text just before pos code (not a comment or string)? */
 static bool code_at(Doc *d, size_t pos)
 {
-    if (!d->is_c)
+    if (!d->lang)
         return true;
     size_t line = buf_line_of(&d->buf, pos), len;
     const uint8_t *roles;
@@ -2185,6 +2553,9 @@ static void ac_update(bool manual)
     if (d->is_c)
         for (size_t i = 0; i < sizeof c_words / sizeof *c_words; i++)
             ac_push(c_words[i], strlen(c_words[i]), prefix, np, SIZE_MAX, NULL);
+    if (d->lang == LANG_PYTHON)
+        for (size_t i = 0; i < sizeof py_words / sizeof *py_words; i++)
+            ac_push(py_words[i], strlen(py_words[i]), prefix, np, SIZE_MAX, NULL);
     if (sense) {
         CScope sc;
         cs_scope_open(&sc, &s, head);
@@ -2501,6 +2872,8 @@ void app_apply_settings(const Settings *s)
     A.autocomplete = s->autocomplete != 0;
     A.blink = s->cursor_blink != 0;
     A.restore_session = s->restore_session != 0;
+    A.trim_whitespace = s->trim_whitespace != 0;
+    A.final_newline = s->final_newline != 0;
     render_set_crt(s->crt > 0);
 }
 
@@ -2861,8 +3234,8 @@ static void draw_pane(Screen *s, int pi, bool focused)
         const uint8_t *roles = NULL, *marks = NULL;
         bool eol_sel = false;
         if (ensure_line_scratch(len + 1)) {
-            if (d->is_c) {
-                st = syntax_c_line(text, (int)len, st, A.roles);
+            if (d->lang) {
+                st = syntax_line(d->lang, text, (int)len, st, A.roles);
                 roles = A.roles;
             }
             memset(A.marks, 0, len + 1);
@@ -2904,15 +3277,19 @@ static void draw_pane(Screen *s, int pi, bool focused)
         ui_vscroll(s, r.x + r.w - 1, by, bh, (int)tab->top, bh, (int)nlines, t);
 
     /* bottom border: modified marker + line:col on the left, file info on the right */
-    char info[64], kind[64];
+    char info[64];
     if (tab->ncurs > 1)
         snprintf(info, sizeof info, " %s%zu:%d  %d cursors ", d->modified ? "* " : "", cline + 1,
                  ccol + 1, tab->ncurs);
     else
         snprintf(info, sizeof info, " %s%zu:%d ", d->modified ? "* " : "", cline + 1, ccol + 1);
     int ilen = screen_text(s, r.x + 2, r.y + r.h - 1, r.w - 4, info, t->info, t->bg, 0);
-    snprintf(kind, sizeof kind, " %s%s%s  %s ", focused && A.overwrite ? "Ovr  " : "",
-             d->is_new ? "New  " : "", d->is_c ? "C" : "Text", d->crlf ? "CRLF" : "LF");
+    char kind[112];
+    if (focused && A.note[0])
+        snprintf(kind, sizeof kind, " %s ", A.note);
+    else
+        snprintf(kind, sizeof kind, " %s%s%s  %s ", focused && A.overwrite ? "Ovr  " : "",
+                 d->is_new ? "New  " : "", syntax_lang_name(d->lang), d->crlf ? "CRLF" : "LF");
     int klen = text_width(kind);
     int kx = r.x + r.w - 2 - klen;
     if (kx > r.x + 2 + ilen)
@@ -3157,7 +3534,7 @@ static void toggle_explorer_focus(void)
 /* ---- dialogs: command palette, quick open, prompts ------------------------------------ */
 
 enum { DLG_NONE, DLG_PALETTE, DLG_QUICKOPEN, DLG_GOTO, DLG_SAVEAS, DLG_NEWFILE, DLG_NEWFOLDER, DLG_RENAME,
-       DLG_BUILDCMD, DLG_RUNCMD, DLG_RECENT, DLG_FOLDER };
+       DLG_BUILDCMD, DLG_RUNCMD, DLG_RECENT, DLG_FOLDER, DLG_FINDFILES };
 
 #define DLG_ROWS      14
 #define DLG_TEXT      1024
@@ -3340,6 +3717,7 @@ static int fuzzy_score(const char *s, const char *q)
 
 static const Command *commands(int *n);
 static void out_set_command(bool run, const char *cmd);
+static void find_in_files(const char *query);
 
 typedef struct {
     int idx, score;
@@ -3468,6 +3846,121 @@ static void open_path_in_pane(const char *path)
     int pane = A.focus >= 0 ? A.focus : clampi(A.last_pane, 0, pane_count() - 1);
     open_in_pane(pane, doc);
     focus_pane(pane);
+}
+
+/* ---- jumps: where go to definition, F8 and Go to Line came from (Alt+Left / Alt+Right) ---- */
+
+#define NAV_MAX 64
+
+typedef struct {
+    char *path;
+    size_t pos;
+} NavPos;
+
+static struct {
+    NavPos back[NAV_MAX], fwd[NAV_MAX];
+    int nback, nfwd;
+} NV;
+
+/* The tab the cursor is in, or the one a jump would land next to. */
+static Tab *current_tab(void)
+{
+    Tab *t = focused_tab();
+    if (!t) {
+        Pane *p = &A.panes[clampi(A.last_pane, 0, pane_count() - 1)];
+        t = p->ntabs ? &p->tabs[p->active] : NULL;
+    }
+    return t;
+}
+
+/* Takes ownership of path. */
+static void nav_push(NavPos *stack, int *n, char *path, size_t pos)
+{
+    if (!path)
+        return;
+    if (*n > 0 && strcmp(stack[*n - 1].path, path) == 0 && stack[*n - 1].pos == pos) {
+        free(path);
+        return;
+    }
+    if (*n == NAV_MAX) {
+        free(stack[0].path);
+        memmove(stack, stack + 1, (NAV_MAX - 1) * sizeof *stack);
+        (*n)--;
+    }
+    stack[(*n)++] = (NavPos){ path, pos };
+}
+
+static void nav_clear(NavPos *stack, int *n)
+{
+    for (int i = 0; i < *n; i++)
+        free(stack[i].path);
+    *n = 0;
+}
+
+/* Before a jump: remember where the cursor is. */
+static void nav_record(void)
+{
+    Tab *t = current_tab();
+    if (!t)
+        return;
+    nav_push(NV.back, &NV.nback, dup_str(tab_doc(t)->path), primary(t)->head);
+    nav_clear(NV.fwd, &NV.nfwd);
+}
+
+/* Opens path in the current pane and puts the cursor at pos (line li when
+ * pos is SIZE_MAX, at byte column col); the line goes to the middle of the
+ * view unless it is already visible. */
+static Tab *show_at(const char *path, size_t pos, size_t li, size_t col)
+{
+    int doc = open_doc(path);
+    if (doc < 0)
+        return NULL;
+    int pane = clampi(A.focus >= 0 ? A.focus : A.last_pane, 0, pane_count() - 1);
+    open_in_pane(pane, doc);
+    focus_pane(pane);
+    Pane *p = &A.panes[pane];
+    if (!p->ntabs)
+        return NULL;
+    Tab *t = &p->tabs[p->active];
+    Doc *d = tab_doc(t);
+    size_t len = buf_len(&d->buf);
+    if (pos == SIZE_MAX) {
+        size_t nl = buf_line_count(&d->buf);
+        li = li >= nl ? nl - 1 : li;
+        const char *text;
+        size_t n = get_line(d, li, &text);
+        pos = buf_line_start(&d->buf, li) + (col < n ? col : n);
+    }
+    pos = pos > len ? len : pos;
+    while (pos > 0 && pos < len && ((unsigned char)buf_at(&d->buf, pos) & 0xC0) == 0x80)
+        pos--;
+    set_single(t, pos, pos);
+    li = buf_line_of(&d->buf, pos);
+    int h = p->body_h > 0 ? p->body_h : 20;
+    if (li < t->top || li >= t->top + (size_t)h)
+        t->top = li > (size_t)(h / 2) ? li - (size_t)(h / 2) : 0;
+    return t;
+}
+
+/* Alt+Left / Alt+Right */
+static void nav_go(bool forward)
+{
+    NavPos *from = forward ? NV.fwd : NV.back, *to = forward ? NV.back : NV.fwd;
+    int *nfrom = forward ? &NV.nfwd : &NV.nback, *nto = forward ? &NV.nback : &NV.nfwd;
+    while (*nfrom > 0) {
+        NavPos np = from[--*nfrom];
+        if (find_doc(np.path) < 0 && !plat_path_exists(np.path)) { /* gone: skip it */
+            free(np.path);
+            continue;
+        }
+        Tab *t = current_tab();
+        if (t)
+            nav_push(to, nto, dup_str(tab_doc(t)->path), primary(t)->head);
+        show_at(np.path, np.pos, 0, 0);
+        free(np.path);
+        return;
+    }
+    snprintf(A.note, sizeof A.note, forward ? "Nothing to go forward to" : "Nothing to go back to");
 }
 
 /* After a rename: documents inside `from` follow it to `to`. */
@@ -4030,6 +4523,7 @@ static void dlg_accept(void)
             size_t nl = buf_line_count(&d->buf);
             size_t li = (size_t)line > nl ? nl - 1 : (size_t)line - 1;
             size_t pos = pos_at_col(d, li, col > 1 ? (int)col - 1 : 0);
+            nav_record();
             set_single(t, pos, pos);
             /* put the line in the middle of the view */
             Pane *p = focused_pane();
@@ -4042,6 +4536,13 @@ static void dlg_accept(void)
     if (kind == DLG_BUILDCMD || kind == DLG_RUNCMD) {
         out_set_command(kind == DLG_RUNCMD, D.text);
         dlg_close();
+        return;
+    }
+    if (kind == DLG_FINDFILES) {
+        char q[DLG_TEXT];
+        snprintf(q, sizeof q, "%s", D.text);
+        dlg_close();
+        find_in_files(q);
         return;
     }
 
@@ -4400,6 +4901,7 @@ static void out_clear(void)
     O.top = O.left = 0;
     O.tail = true;
     O.errors = O.warnings = 0;
+    O.sel_pending = false;
 }
 
 /* A file named in the output; relative names are relative to the folder make is in. */
@@ -4554,11 +5056,20 @@ static bool is_cpp(const char *path)
                    strcmp(dot, ".C") == 0);
 }
 
+static bool is_python(const char *path)
+{
+    return path && syntax_lang(path) == LANG_PYTHON;
+}
+
+/* F9 on a Python file checks its syntax; Ctrl+F9 runs it (unbuffered, so output
+ * shows as it comes). */
 static const char *default_build(void)
 {
+    const char *f = out_file();
+    if (is_python(f))
+        return ON_WINDOWS ? "python -m py_compile $file" : "python3 -m py_compile $file";
     if (makefile_name())
         return "make";
-    const char *f = out_file();
     if (ON_WINDOWS)
         return f && is_cpp(f) ? "g++ -Wall -g -o $dir\\$name $file" : "gcc -Wall -g -o $dir\\$name $file";
     return f && is_cpp(f) ? "g++ -Wall -g -o $dir/$name $file" : "gcc -Wall -g -o $dir/$name $file";
@@ -4566,6 +5077,8 @@ static const char *default_build(void)
 
 static const char *default_run(void)
 {
+    if (is_python(out_file()))
+        return ON_WINDOWS ? "python -u $file" : "python3 -u $file";
     const char *mk = makefile_name();
     if (mk && makefile_has_target(mk, "run"))
         return "make run";
@@ -4738,6 +5251,7 @@ static void out_jump(int i)
 {
     OutLine *l = &O.lines[i];
     O.sel = i;
+    O.sel_pending = false;
     O.tail = false;
     O.follow = true;
     if (!l->file)
@@ -4746,30 +5260,18 @@ static void out_jump(int i)
         snprintf(O.status, sizeof O.status, "Can't find that file");
         return;
     }
-    int doc = open_doc(l->file);
-    if (doc < 0)
-        return;
-    int pane = clampi(A.last_pane, 0, pane_count() - 1);
-    open_in_pane(pane, doc);
-    focus_pane(pane);
-    Pane *p = &A.panes[pane];
-    if (!p->ntabs)
-        return;
-    Tab *t = &p->tabs[p->active];
-    Doc *d = tab_doc(t);
-    size_t nl = buf_line_count(&d->buf);
-    size_t li = (size_t)l->line > nl ? nl - 1 : (size_t)l->line - 1;
-    const char *text;
-    size_t len = get_line(d, li, &text);
-    size_t off = l->col > 1 ? ((size_t)l->col - 1 < len ? (size_t)l->col - 1 : len) : 0;
-    size_t pos = buf_line_start(&d->buf, li) + off;
-    set_single(t, pos, pos);
-    t->top = li > (size_t)(p->body_h / 2) ? li - (size_t)(p->body_h / 2) : 0;
+    nav_record();
+    A.focus = clampi(A.last_pane, 0, pane_count() - 1);
+    show_at(l->file, SIZE_MAX, l->line > 0 ? (size_t)l->line - 1 : 0, l->col > 1 ? (size_t)l->col - 1 : 0);
 }
 
 /* F8 / Shift+F8: the next or previous error or warning, around the end. */
 static void out_next_error(bool forward)
 {
+    if (forward && O.sel_pending && O.sel >= 0 && O.sel < O.n && O.lines[O.sel].file) {
+        out_jump(O.sel); /* the first search result, selected but not visited yet */
+        return;
+    }
     int i = O.sel;
     for (int k = 0; k < O.n; k++) {
         i = forward ? (i + 1) % O.n : (i <= 0 ? O.n - 1 : i - 1);
@@ -4854,7 +5356,7 @@ static void draw_output(Screen *s)
     bool focused = O.focused;
     screen_fill(s, r.x, r.y, r.w, r.h, ' ', t->text, t->bg);
     ui_frame(s, r, focused, focused ? t->frame_active : t->frame_inactive, t->bg);
-    const char *title = O.shown == OUT_RUN ? " RUN " : " BUILD ";
+    const char *title = O.shown == OUT_RUN ? " RUN " : O.shown == OUT_SEARCH ? " SEARCH " : " BUILD ";
     int tl = screen_text(s, r.x + 2, r.y, r.w - 4, title, focused ? t->tab_active : t->tab_inactive, t->bg, 0);
     if (O.status[0]) {
         char st[112];
@@ -4901,6 +5403,255 @@ static void draw_output(Screen *s)
     }
     if (O.n > ih)
         ui_vscroll(s, r.x + r.w - 1, r.y + 1, ih, O.top, ih, O.n, t);
+}
+
+/* ---- find in files (Ctrl+Shift+F): every line that has the text, in the output panel ---- */
+
+#define SEARCH_MAX_LINES 10000
+#define SEARCH_MAX_FILES 50000
+#define SEARCH_MAX_SIZE  (32u << 20)
+
+typedef struct {
+    const char *q;
+    size_t n;
+    bool icase;
+    int files, hits, seen;
+    bool full;          /* stopped at SEARCH_MAX_LINES */
+} Search;
+
+/* Folders not searched: hidden ones, build output and vendored code. */
+static bool search_skip_dir(const char *name)
+{
+    static const char *const names[] = {
+        "vendor", "third_party", "thirdparty", "3rdparty", "external", "node_modules",
+        "build", "out", "bin", "obj", "dist", "target", "CMakeFiles",
+    };
+    if (name[0] == '.')
+        return true;
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
+        if (same_nocase(name, names[i]))
+            return true;
+    return false;
+}
+
+/* Files that are never text: not even read. */
+static bool binary_name(const char *name)
+{
+    static const char *const exts[] = {
+        ".exe", ".dll", ".so", ".dylib", ".o", ".obj", ".a", ".lib", ".pdb", ".ilk", ".exp",
+        ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".ico", ".pdf", ".ttf", ".otf", ".woff", ".woff2",
+        ".zip", ".gz", ".xz", ".bz2", ".7z", ".tar", ".dmg", ".iso", ".bin", ".class", ".jar", ".wasm",
+        ".mp3", ".wav", ".ogg", ".mp4", ".mov",
+    };
+    const char *dot = strrchr(name, '.');
+    if (!dot)
+        return false;
+    for (size_t i = 0; i < sizeof exts / sizeof exts[0]; i++)
+        if (same_nocase(dot, exts[i]))
+            return true;
+    return false;
+}
+
+static void search_text(Search *S, const char *path, const char *text, size_t len)
+{
+    if (len < S->n || memchr(text, '\0', len < 8000 ? len : 8000))
+        return; /* too short, or binary */
+    const char *rel = rel_to_root(path);
+    size_t at = 0, line = 0, ls = 0, counted = 0;
+    bool any = false;
+    while (at + S->n <= len && !S->full) {
+        size_t m = text_find(text, at, len - S->n, S->q, S->n, S->icase);
+        if (m == SIZE_MAX)
+            break;
+        for (; counted < m; counted++)
+            if (text[counted] == '\n') {
+                line++;
+                ls = counted + 1;
+            }
+        size_t le = m;
+        while (le < len && text[le] != '\n')
+            le++;
+        /* "src/app.c:12:5: the line" with the indentation dropped */
+        size_t ts = ls;
+        while (ts < m && (text[ts] == ' ' || text[ts] == '\t'))
+            ts++;
+        size_t tn = le - ts;
+        if (tn > 400)
+            tn = 400;
+        if (tn > 0 && text[ts + tn - 1] == '\r')
+            tn--;
+        char head[64];
+        int hn = snprintf(head, sizeof head, ":%zu:%zu: ", line + 1, m - ls + 1);
+        size_t rn = strlen(rel), total = rn + (size_t)hn + tn;
+        char *s = malloc(total + 1);
+        if (s) {
+            memcpy(s, rel, rn);
+            memcpy(s + rn, head, (size_t)hn);
+            memcpy(s + rn + (size_t)hn, text + ts, tn);
+            s[total] = '\0';
+            int before = O.n;
+            out_add(s, total, LOC_INFO);
+            if (O.n > before) {
+                OutLine *l = &O.lines[O.n - 1];
+                l->file = dup_str(path);
+                l->line = (long)line + 1;
+                l->col = (long)(m - ls) + 1;
+            }
+            free(s);
+        }
+        any = true;
+        S->full = ++S->hits >= SEARCH_MAX_LINES;
+        at = le + 1; /* one result per line */
+    }
+    S->files += any;
+}
+
+static void search_dir(Search *S, const char *dir, int depth)
+{
+    if (depth > 16 || S->full || S->seen > SEARCH_MAX_FILES)
+        return;
+    DirEntry *e;
+    int n = plat_list_dir(dir, &e);
+    if (n <= 0)
+        return;
+    for (int i = 0; i < n && !S->full; i++) {
+        if (e[i].is_dir ? search_skip_dir(e[i].name) : e[i].name[0] == '.')
+            continue;
+        char *path = path_join(dir, e[i].name);
+        if (!path)
+            continue;
+        if (e[i].is_dir) {
+            search_dir(S, path, depth + 1);
+        } else if (S->seen++ <= SEARCH_MAX_FILES) {
+            int di = find_doc(path);
+            if (di >= 0) { /* an open file: what is in the editor, saved or not */
+                Doc *d = A.docs[di];
+                search_text(S, path, buf_contiguous(&d->buf), buf_len(&d->buf));
+            } else if (!binary_name(e[i].name)) {
+                char *text;
+                size_t len;
+                if (plat_read_file(path, &text, &len) == FILE_OK) {
+                    if (len <= SEARCH_MAX_SIZE)
+                        search_text(S, path, text, len);
+                    free(text);
+                }
+            }
+        }
+        free(path);
+    }
+    plat_free_dir(e, n);
+}
+
+static char g_search_last[DLG_TEXT];
+
+static void find_in_files(const char *query)
+{
+    size_t n = strlen(query);
+    if (n == 0)
+        return;
+    if (O.proc) {
+        error_box("Find in Files", "A build or program is running in the output panel.\n\nStop it first (F9).");
+        return;
+    }
+    snprintf(g_search_last, sizeof g_search_last, "%s", query);
+    Search S = { query, n, true, 0, 0, 0, false };
+    for (size_t i = 0; i < n; i++) /* smart case, as in Find */
+        if (isupper((unsigned char)query[i]))
+            S.icase = false;
+    out_clear();
+    O.shown = OUT_SEARCH;
+    char *head = malloc(n + 32);
+    if (head) {
+        snprintf(head, n + 32, "> find \"%s\"%s", query, S.icase ? "" : " (match case)");
+        out_add_str(head, OUTK_CMD);
+        free(head);
+    }
+    uint64_t t0 = plat_ticks_ms();
+    search_dir(&S, A.root, 0);
+    char msg[160];
+    double secs = (double)(plat_ticks_ms() - t0) / 1000.0;
+    if (S.hits == 0)
+        snprintf(msg, sizeof msg, "No matches (%.1f s)", secs);
+    else
+        snprintf(msg, sizeof msg, "%d line%s in %d file%s%s (%.1f s)", S.hits, S.hits == 1 ? "" : "s", S.files,
+                 S.files == 1 ? "" : "s", S.full ? ", stopped there" : "", secs);
+    out_add_str(msg, S.hits ? OUTK_DONE : OUTK_FAIL);
+    snprintf(O.status, sizeof O.status, S.hits ? "%d in %d files  F8 next" : "No matches", S.hits, S.files);
+    O.tail = false;
+    O.top = 0;
+    O.sel = S.hits ? 1 : -1;
+    O.sel_pending = S.hits > 0;
+    out_focus();
+}
+
+/* The text to search for: the selection (one line), else the word at the cursor. */
+static void search_seed(char *buf, size_t cap)
+{
+    buf[0] = '\0';
+    Tab *t = focused_tab();
+    if (t && !O.focused) {
+        Doc *d = tab_doc(t);
+        Cur *c = primary(t);
+        size_t s = cur_min(c), e = cur_max(c);
+        if (s == e)
+            word_at(d, c->head, &s, &e);
+        if (e > s && e - s < cap && buf_line_of(&d->buf, s) == buf_line_of(&d->buf, e)) {
+            buf_copy(&d->buf, s, e - s, buf);
+            buf[e - s] = '\0';
+            return;
+        }
+    }
+    snprintf(buf, cap, "%s", g_search_last);
+}
+
+static void cmd_find_in_files(void)
+{
+    char seed[DLG_TEXT];
+    search_seed(seed, sizeof seed);
+    dlg_open(DLG_FINDFILES, "Find in Files", seed,
+             "All files but vendor/, build/, hidden ones. Smart case. F8: next result");
+}
+
+/* ---- go to definition (F12) ---- */
+
+static void goto_definition(Tab *t)
+{
+    Doc *d = tab_doc(t);
+    size_t head = primary(t)->head, s, e;
+    if (!word_at(d, head, &s, &e)) {
+        snprintf(A.note, sizeof A.note, "No name at the cursor");
+        return;
+    }
+    char name[64];
+    size_t nn = e - s < sizeof name - 1 ? e - s : sizeof name - 1;
+    buf_copy(&d->buf, s, nn, name);
+    name[nn] = '\0';
+    CSense sn;
+    if (!d->is_c || !sense_for(t, &sn)) {
+        snprintf(A.note, sizeof A.note, "Go to definition works in C files");
+        return;
+    }
+    CDef def;
+    if (!cs_definition(&sn, s, e, &def)) {
+        snprintf(A.note, sizeof A.note, "No declaration of %s found", name);
+        return;
+    }
+    const char *path = def.file == sn.cur ? d->path : cindex_path(def.file);
+    if (!path) {
+        snprintf(A.note, sizeof A.note, "%s is part of the C library", name);
+        return;
+    }
+    char *p = dup_str(path); /* the index may change while the file opens */
+    if (!p)
+        return;
+    if (def.file == sn.cur && def.off == s) {
+        free(p);
+        snprintf(A.note, sizeof A.note, "This is the only declaration of %s", name);
+        return;
+    }
+    nav_record();
+    show_at(p, def.off, 0, 0);
+    free(p);
 }
 
 static void cmd_build(void) { out_begin(true, false); }
@@ -5152,6 +5903,22 @@ static void cmd_crt(void) { render_set_crt(!render_crt()); }
 static void cmd_complete(void) { ac_update(true); }
 static void cmd_param_hint(void) { SG.hidden = false; }
 static void cmd_quit(void) { A.quit = true; }
+static void move_up_tab(Tab *t) { move_lines(t, false); }
+static void move_down_tab(Tab *t) { move_lines(t, true); }
+static void cmd_move_up(void) { with_tab(move_up_tab); }
+static void cmd_move_down(void) { with_tab(move_down_tab); }
+static void cmd_duplicate(void) { with_tab(duplicate_lines); }
+static void cmd_delete_lines(void) { with_tab(delete_lines); }
+static void cmd_goto_definition(void) { with_tab(goto_definition); }
+static void cmd_back(void) { nav_go(false); }
+static void cmd_forward(void) { nav_go(true); }
+
+static void trim_tab(Tab *t)
+{
+    int n = tidy_doc(tab_doc(t), true, false);
+    snprintf(A.note, sizeof A.note, n ? "Trimmed %d line%s" : "No trailing spaces", n, n == 1 ? "" : "s");
+}
+static void cmd_trim(void) { with_tab(trim_tab); }
 
 /* settings.ini in a tab; saving it applies it. */
 static void cmd_open_settings(void)
@@ -5216,11 +5983,20 @@ static const Command *commands(int *n)
         { "Edit: Add Cursor Above",          "Ctrl+Alt+Up",    cmd_cursor_above },
         { "Edit: Add Cursor Below",          "Ctrl+Alt+Down",  cmd_cursor_below },
         { "Edit: Select Next Occurrence",    "Ctrl+D",         cmd_next_occurrence },
+        { "Edit: Move Lines Up",             "Ctrl+Alt+Shift+Up",   cmd_move_up },
+        { "Edit: Move Lines Down",           "Ctrl+Alt+Shift+Down", cmd_move_down },
+        { "Edit: Duplicate Lines",           "Ctrl+Shift+D",   cmd_duplicate },
+        { "Edit: Delete Lines",              "Ctrl+Shift+K",   cmd_delete_lines },
+        { "Edit: Trim Trailing Whitespace",  "",               cmd_trim },
         { "Edit: Complete Word",             "Ctrl+Space",     cmd_complete },
         { "Edit: Show Parameter Hints",      "Ctrl+Shift+Space", cmd_param_hint },
         { "Search: Find",                    "Ctrl+F",         cmd_find },
         { "Search: Replace",                 "Ctrl+H",         cmd_replace },
+        { "Search: Find in Files...",        "Ctrl+Shift+F",   cmd_find_in_files },
         { "Go: Go to Line...",               "Ctrl+G",         cmd_goto_line },
+        { "Go: Go to Definition",            "F12",            cmd_goto_definition },
+        { "Go: Back",                        "Alt+Left",       cmd_back },
+        { "Go: Forward",                     "Alt+Right",      cmd_forward },
         { "Go: Matching Bracket",            "Ctrl+Shift+\\",  cmd_bracket },
         { "Build: Build",                    "F9",             cmd_build },
         { "Build: Build and Run",            "Ctrl+F9",        cmd_build_run },
@@ -5279,8 +6055,21 @@ static bool handle_global_key(int key, unsigned mods)
         out_next_error(!shift);
         return true;
     }
+    if (key == KEY_F12 && !ctrl && !alt && !shift) {
+        if (t && !O.focused)
+            goto_definition(t);
+        return true;
+    }
+    if (alt && !ctrl && !shift && (key == KEY_LEFT || key == KEY_RIGHT)) { /* back / forward */
+        nav_go(key == KEY_RIGHT);
+        return true;
+    }
     if (!ctrl || alt) /* Ctrl+Alt is AltGr on many keyboards: that's typing, not a shortcut */
         return false;
+    if (key == 'f' && shift) {
+        cmd_find_in_files();
+        return true;
+    }
 
     switch (key) {
     case '=':
@@ -5293,10 +6082,10 @@ static bool handle_global_key(int key, unsigned mods)
     case '0':
         render_set_step(render_default_step(plat_display_scale()));
         return true;
-    case 't': /* temporary until the command palette (M5) */
+    case 't': /* switch theme (the palette has both themes too) */
         A.theme = A.theme == &theme_classic ? &theme_dark : &theme_classic;
         return true;
-    case 'l': /* temporary until the command palette (M5) */
+    case 'l': /* Ctrl+Shift+L: line numbers */
         if (!shift)
             return false;
         A.line_numbers = !A.line_numbers;
@@ -5403,7 +6192,15 @@ static bool handle_global_key(int key, unsigned mods)
         set_single(t, 0, buf_len(&tab_doc(t)->buf));
         return true;
     case 'd':
-        select_next_occurrence(t);
+        if (shift)
+            duplicate_lines(t);
+        else
+            select_next_occurrence(t);
+        return true;
+    case 'k':
+        if (!shift)
+            return false;
+        delete_lines(t);
         return true;
     case ' ': /* Ctrl+Space: completion; Ctrl+Shift+Space: the parameter hint again */
         if (shift)
@@ -5571,6 +6368,10 @@ static void handle_editor_key(int key, unsigned mods)
         }
     }
 
+    if (ctrl && alt && shift && (key == KEY_UP || key == KEY_DOWN)) {
+        move_lines(t, key == KEY_DOWN);
+        return;
+    }
     if (ctrl && alt && (key == KEY_UP || key == KEY_DOWN)) {
         add_cursor_vertical(t, key == KEY_DOWN);
         return;
@@ -5863,8 +6664,52 @@ static void handle_click(const Event *ev)
     }
 }
 
+/* The widest of the lines a tab shows, in columns: how far it can scroll right. */
+static int widest_visible(const Pane *p, const Tab *t)
+{
+    Doc *d = tab_doc(t);
+    size_t n = buf_line_count(&d->buf);
+    int w = 0;
+    for (size_t l = t->top; l < n && l < t->top + (size_t)p->body_h; l++) {
+        int c = col_of(d, buf_line_end(&d->buf, l));
+        if (c > w)
+            w = c;
+    }
+    return w;
+}
+
+/* Shift+wheel, a tilting wheel or a sideways touchpad swipe: positive = right. */
+static void wheel_sideways(int cx, int cy, int notches)
+{
+    for (int i = 0; i < pane_count(); i++) {
+        Pane *p = &A.panes[i];
+        if (!rect_contains(p->rect, cx, cy) || !p->ntabs)
+            continue;
+        Tab *t = &p->tabs[p->active];
+        int left = t->left + notches * 6;
+        if (notches > 0) { /* stop once the end of the widest line shows, with room after it */
+            int max = widest_visible(p, t) - p->text_w + 4;
+            t->left = clampi(left, 0, max > t->left ? max : t->left);
+        } else {
+            t->left = clampi(left, 0, t->left);
+        }
+    }
+}
+
 static void handle_wheel(const Event *ev)
 {
+    int cx, cy;
+    pixel_to_cell(ev->x, ev->y, &cx, &cy);
+    bool shift = (ev->mods & MOD_SHIFT) && !(ev->mods & MOD_CTRL);
+
+    A.wheel_acc_x += shift ? -ev->wheel_y : ev->wheel_x;
+    int side = (int)A.wheel_acc_x;
+    A.wheel_acc_x -= (float)side;
+    if (side)
+        wheel_sideways(cx, cy, side);
+    if (shift)
+        return;
+
     A.wheel_acc += ev->wheel_y;
     int notches = (int)A.wheel_acc;
     if (notches == 0)
@@ -5876,8 +6721,6 @@ static void handle_wheel(const Event *ev)
         return;
     }
 
-    int cx, cy;
-    pixel_to_cell(ev->x, ev->y, &cx, &cy);
     if (rect_contains(A.side_rect, cx, cy)) {
         A.side_top -= notches * 3;
         return;
@@ -5921,6 +6764,8 @@ bool app_handle(const Event *ev)
     /* typing or clicking shows the cursor right away */
     if (ev->type == EV_KEY || ev->type == EV_TEXT || ev->type == EV_MOUSE_DOWN)
         A.blink_epoch = plat_ticks_ms();
+    if (ev->type == EV_KEY || ev->type == EV_MOUSE_DOWN)
+        A.note[0] = '\0';
 
     switch (ev->type) {
     case EV_QUIT:

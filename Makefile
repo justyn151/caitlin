@@ -110,6 +110,7 @@ fonts:
 	./build/tools/fontbake$(EXE) fonts/PxPlus_IBM_VGA_8x16.ttf font_vga_8x16 "IBM VGA 8x16" 8 16 >> src/font_data.c
 	./build/tools/fontbake$(EXE) fonts/PxPlus_IBM_EGA_8x14.ttf font_ega_8x14 "IBM EGA 8x14" 8 14 >> src/font_data.c
 	./build/tools/fontbake$(EXE) fonts/PxPlus_IBM_XGA-AI_12x20.ttf font_xga_12x20 "IBM XGA 12x20" 12 20 >> src/font_data.c
+	./build/tools/fontbake$(EXE) fonts/Px437_IBM_XGA-AI_12x23.ttf font_xga_12x23 "IBM XGA 12x23" 12 23 fonts/PxPlus_IBM_XGA-AI_12x20.ttf 20 >> src/font_data.c
 
 clean:
 	rm -rf build/debug build/release

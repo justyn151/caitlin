@@ -27,18 +27,6 @@ static const char *base_name(const char *path)
     return b;
 }
 
-static bool has_c_ext(const char *name)
-{
-    const char *dot = strrchr(name, '.');
-    if (!dot)
-        return false;
-    static const char *exts[] = { ".c", ".h", ".cc", ".cpp", ".hpp", ".cxx", ".inc", NULL };
-    for (const char **e = exts; *e; e++)
-        if (strcmp(dot, *e) == 0)
-            return true;
-    return false;
-}
-
 /* Tabs if more lines are indented with tabs than with spaces. */
 static bool detect_tabs(const char *t, size_t n)
 {
@@ -90,7 +78,8 @@ Doc *doc_open(const char *path, char *err, size_t errlen)
         return NULL;
     }
     d->name = base_name(d->path);
-    d->is_c = has_c_ext(d->name);
+    d->lang = syntax_lang(d->name);
+    d->is_c = d->lang == LANG_C;
 
     char *text = NULL;
     size_t len = 0;
@@ -481,7 +470,7 @@ bool doc_find(Doc *d, const char *needle, size_t n, size_t from, bool forward, b
 
 SynState doc_syn_state(Doc *d, size_t line)
 {
-    if (!d->is_c)
+    if (!d->lang)
         return SYN_STATE_START;
     size_t nlines = buf_line_count(&d->buf);
     if (line >= nlines)
@@ -524,7 +513,7 @@ SynState doc_syn_state(Doc *d, size_t line)
             cap = nc;
         }
         buf_copy(&d->buf, start, len, text);
-        d->syn[i + 1] = syntax_c_line(text, (int)len, d->syn[i], roles);
+        d->syn[i + 1] = syntax_line(d->lang, text, (int)len, d->syn[i], roles);
         d->syn_valid++;
     }
     return d->syn[line];
@@ -538,9 +527,10 @@ bool doc_set_path(Doc *d, const char *path)
     free(d->path);
     d->path = p;
     d->name = base_name(p);
-    bool was_c = d->is_c;
-    d->is_c = has_c_ext(d->name);
-    if (d->is_c != was_c)
+    Lang was = d->lang;
+    d->lang = syntax_lang(d->name);
+    d->is_c = d->lang == LANG_C;
+    if (d->lang != was)
         d->syn_valid = 0;
     d->disk_stamp = plat_file_mtime(p);
     return true;

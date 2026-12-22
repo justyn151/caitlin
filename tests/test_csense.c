@@ -26,6 +26,7 @@ static int failures, checks;
 static CFile g_hdr[8];
 static const CFile *g_hdrp[8];
 static int g_nhdr;
+static const char *g_hdrsrc[8];
 static CFile g_cur;
 static char g_text[1 << 16];
 static size_t g_len, g_pos;
@@ -549,8 +550,97 @@ static void test_real_code(void)
     }
 }
 
+/* ---- go to definition ---- */
+
+static bool ident_char(char c)
+{
+    return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+}
+
+/* Where the name at the cursor is declared: "cur" or "h<n>", then ':' and the
+ * rest of that line from the name on ("-" when not found). */
+static const char *def_at(const char *src)
+{
+    static char out[256];
+    CSense s = doc(src);
+    size_t a = g_pos, b = g_pos;
+    while (a > 0 && ident_char(g_text[a - 1]))
+        a--;
+    while (b < g_len && ident_char(g_text[b]))
+        b++;
+    CDef d;
+    if (!cs_definition(&s, a, b, &d))
+        return "-";
+    const char *text = NULL;
+    int n = snprintf(out, sizeof out, "cur:");
+    if (d.file == &g_cur)
+        text = g_text;
+    for (int i = 0; i < g_nhdr && !text; i++)
+        if (d.file == &g_hdr[i]) {
+            text = g_hdrsrc[i];
+            n = snprintf(out, sizeof out, "h%d:", i);
+        }
+    if (!text)
+        return "?";
+    const char *p = text + d.off;
+    while (*p && *p != '\n' && n < (int)sizeof out - 1)
+        out[n++] = *p++;
+    out[n] = '\0';
+    return out;
+}
+
+static void test_definitions(void)
+{
+    static const char *const hdr[] = {
+        "typedef struct Point { int x, y; } Point;\n"
+        "int area(const Point *p);\n"
+        "extern int counter;\n"
+        "#define MAX_POINTS 64\n",
+    };
+    headers(hdr, 1);
+    g_hdrsrc[0] = hdr[0];
+
+    /* a function: its body, then (asked on the body's name) the prototype */
+    const char *body = "int area(const Point *p)\n{\n    return p->x * p->y;\n}\n";
+    char src[512];
+    snprintf(src, sizeof src, "%svoid f(void) { ar|ea(0); }\n", body);
+    CHECK(strcmp(def_at(src), "cur:area(const Point *p)") == 0, "call -> body: %s", def_at(src));
+    snprintf(src, sizeof src, "int ar|ea(const Point *p)\n{\n    return 0;\n}\n");
+    CHECK(strcmp(def_at(src), "h0:area(const Point *p);") == 0, "body -> prototype: %s", def_at(src));
+
+    /* a prototype only */
+    CHECK(strcmp(def_at("void f(void) { ar|ea(0); }"), "h0:area(const Point *p);") == 0, "prototype: %s",
+          def_at("void f(void) { ar|ea(0); }"));
+    /* typedef, macro, extern variable */
+    CHECK(strcmp(def_at("Po|int q;"), "h0:Point;") == 0, "typedef: %s", def_at("Po|int q;"));
+    CHECK(strcmp(def_at("int a[MAX_PO|INTS];"), "h0:MAX_POINTS 64") == 0, "macro: %s",
+          def_at("int a[MAX_PO|INTS];"));
+    CHECK(strcmp(def_at("void f(void) { coun|ter++; }"), "h0:counter;") == 0, "extern: %s",
+          def_at("void f(void) { coun|ter++; }"));
+
+    /* members, after . and -> (also on the next line) */
+    CHECK(strcmp(def_at("void f(Point *p) { p->|y = 1; }"), "h0:y; } Point;") == 0, "->: %s",
+          def_at("void f(Point *p) { p->|y = 1; }"));
+    CHECK(strcmp(def_at("void f(Point q) { q\n    .x| = 1; }"), "h0:x, y; } Point;") == 0, ".: %s",
+          def_at("void f(Point q) { q\n    .x| = 1; }"));
+
+    /* locals and parameters */
+    CHECK(strcmp(def_at("void f(int count)\n{\n    int total = 0;\n    total += cou|nt;\n}\n"),
+                 "cur:count)") == 0, "parameter");
+    CHECK(strcmp(def_at("void f(int count)\n{\n    int total = 0;\n    to|tal += count;\n}\n"),
+                 "cur:total = 0;") == 0, "local");
+    /* a local hides a global of the same name */
+    CHECK(strcmp(def_at("void f(void)\n{\n    int counter = 1;\n    coun|ter++;\n}\n"),
+                 "cur:counter = 1;") == 0, "shadowing");
+
+    /* unknown */
+    CHECK(strcmp(def_at("void f(void) { nowh|ere(); }"), "-") == 0, "unknown: %s",
+          def_at("void f(void) { nowh|ere(); }"));
+}
+
 int main(void)
 {
+    test_definitions();
     test_members();
     test_signatures();
     test_declarations();

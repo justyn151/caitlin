@@ -64,6 +64,10 @@ static void test_parse(void)
     expect_loc("Makefile:5: *** missing separator.  Stop.", "Makefile", 5, 0, LOC_ERROR);
     expect_loc("/usr/bin/ld: main.c:12: undefined reference to `foo'", "main.c", 12, 0, LOC_ERROR);
     expect_loc("main.c:12: error: old style", "main.c", 12, 0, LOC_ERROR);
+    expect_loc("  File \"C:\\proj\\app.py\", line 12, in <module>", "C:\\proj\\app.py", 12, 0, LOC_INFO);
+    expect_loc("  File \"lib/x y.py\", line 3", "lib/x y.py", 3, 0, LOC_INFO);
+    expect_none("  File \"<frozen runpy>\", line 198, in _run_module_as_main");
+    expect_none("  File \"<stdin>\", line");
     expect_none("main.c: In function 'main':");
     expect_none("make: *** [Makefile:5: all] Error 1");
     expect_none("gcc -Wall -o main main.c");

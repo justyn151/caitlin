@@ -80,7 +80,7 @@ Source files (✓ = exists):
 | ✓ `screen.h/.c` | the cell grid |
 | ✓ `ui.h/.c` | frames, scrollbars, box-drawing constants |
 | ✓ `theme.h/.c` | Classic and Dark |
-| ✓ `syntax.h/.c` | C highlighter, per line with carried state (block comments, `\` continuations) |
+| ✓ `syntax.h/.c` | C and Python highlighters, per line with carried state (block comments, docstrings, `\` continuations); language from the file name |
 | ✓ `utf8.h/.c` | UTF-8 decoding |
 | ✓ `buffer.h/.c` | gap buffer + incrementally updated line index (tested in `tests/test_buffer.c`) |
 | ✓ `doc.h/.c` | document: load/save, CRLF↔LF, BOM, indent style, syntax-state cache, undo/redo transactions (tested in `tests/test_undo.c`), find |
@@ -92,7 +92,7 @@ Source files (✓ = exists):
 | ✓ `cparse.h/.c` | small C parser: tokens, `#if` evaluation, declarations, structs, function bodies, locals on demand (no macro expansion) |
 | ✓ `csense.h/.c` | queries: type of an expression before `.`/`->`, members, the call around the cursor and its parameter (tested in `tests/test_csense.c`) |
 | ✓ `cindex.h/.c` | the folder's C files and the headers they include (followed anywhere in the folder), built-in libc, reparsed on change |
-| `commands.c` | upcoming (with the command palette) |
+| (palette) | the command list lives in `app.c` (`commands()`); every command is a function there |
 
 A terminal backend (`cedit -t`, for SSH) could be added later as another platform file.
 
@@ -150,32 +150,40 @@ window position/size/maximized (restored only if still on a connected screen), f
 - **Saving**: written to `<file>.cedit~`, flushed to disk, then atomically swapped in
   (`ReplaceFileW` keeps attributes/ACLs on Windows; `rename` + `fsync` on POSIX, saving through
   symlinks). A failed save leaves the original untouched and shows why.
-- Closing a tab or quitting with unsaved changes asks Save / Don't Save / Cancel (native dialog
-  for now; Turbo-style dialog in M5).
+- Closing a tab or quitting with unsaved changes asks Save / Don't Save / Cancel (Turbo-style
+  dialog).
+- **Tidying on save** (settings, both on by default): spaces and tabs at line ends are removed
+  (not in Markdown, where they mean a line break) and a final line break is added. It is one
+  undo step, done only when something changes.
+
 
 ## Fonts
 
 **The Ultimate Oldschool PC Font Pack** by VileR (int10h.org, CC BY-SA 4.0):
 PxPlus IBM EGA 8×14, VGA 8×16 and XGA 12×20, 749 glyphs each (CP437 box drawing
-plus extra Unicode). Baked into the binary; credit goes in the About box + README.
+plus extra Unicode), and Px437 IBM XGA 12×23 (CP437 only; `fontbake` fills in the other
+glyphs from XGA 12×20, the same design). Baked into the binary; credit goes in the About
+box + README.
 
-Only whole-number scaling, so text is always pixel-sharp. The three fonts interleave so
-no step is a big jump:
+Only whole-number scaling, so text is always pixel-sharp. The four fonts interleave so
+each step is 8–25% bigger than the last (12×23 fills the old 20 → 28 jump):
 
 | Height | Font × scale |
 |---|---|
 | 14 | EGA ×1 |
 | 16 | VGA ×1 |
 | 20 | XGA ×1 |
+| 23 | XGA 12×23 ×1 |
 | 28 | EGA ×2 |
 | 32 | VGA ×2 |
 | 40 | XGA ×2 |
 | 48 | VGA ×3 |
 | 56 | EGA ×4 |
-| 60 | XGA ×3 |
 | 64 | VGA ×4 |
+| 69 | XGA 12×23 ×3 |
 | 80 | XGA ×4 |
-| 96 | VGA ×6 |
+| 92 | XGA 12×23 ×4 |
+| 112 | EGA ×8 |
 
 Ctrl+Plus / Ctrl+Minus / Ctrl+wheel change size; Ctrl+0 resets to the default for
 the display's DPI. Characters missing from the font show as a small hollow box.
@@ -213,7 +221,7 @@ Light gray text, white bold keywords, soft colors.
 | Selection | `#1C3F94` bg, white text |
 | Dialogs | `#AAAAAA` bg, black text |
 
-Optional CRT effect (scanlines/glow) at the very end, off by default.
+CRT effect (scanlines/glow), off by default: done in M8.
 
 ## Keys
 
@@ -240,12 +248,13 @@ Optional CRT effect (scanlines/glow) at the very end, off by default.
 | Explorer: F5, Esc | Re-read folders / back to the editor | ✓ |
 | Explorer: F2, Delete | Rename / delete (asks first; folders with everything in them) | ✓ |
 | Ctrl+1 / Ctrl+2 | Focus pane 1 / 2 | ✓ |
-| Ctrl+\ | Split (cycles: side by side → stacked → single) | ✓ (final split commands in M5) |
+| Ctrl+\ | Split (cycles: side by side → stacked → single) | ✓ (also palette: Split Side by Side / Stacked / Single Pane) |
 | Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab | ✓ |
 | Ctrl+Plus / Minus / 0, Ctrl+wheel | Font size | ✓ |
+| Shift+wheel (or a tilting wheel / sideways swipe) | Scroll sideways | ✓ |
 | Alt+Enter | Fullscreen | ✓ |
-| Ctrl+T | Toggle theme | ✓ temporary → palette in M5 |
-| Ctrl+Shift+L | Toggle line numbers | ✓ temporary → palette in M5 |
+| Ctrl+T | Toggle theme (palette: both themes) | ✓ |
+| Ctrl+Shift+L | Toggle line numbers | ✓ |
 | Ctrl+N / Ctrl+Shift+N | New file / new folder (in the explorer's selection, else next to the current file) | ✓ |
 | Ctrl+O, Ctrl+P | Open a file by name (fuzzy search over the explorer folder; recent files first) | ✓ |
 | Ctrl+R | Open a recent file | ✓ |
@@ -260,6 +269,12 @@ Optional CRT effect (scanlines/glow) at the very end, off by default.
 | Ctrl+F, Enter / Shift+Enter, F3 / Shift+F3 | Find (incremental, smart case, match count) / next / previous | ✓ |
 | Ctrl+H | Replace: Tab switches Find/With, Enter replaces and goes to the next, Ctrl+Enter replaces all | ✓ |
 | Ctrl+G | Go to line (or line:column) | ✓ |
+| Ctrl+Shift+F | Find in files: dialog prefilled with the selection or word; results in the output panel | ✓ |
+| F12 | Go to definition (C): body, then prototype on the next press; members, locals, macros | ✓ |
+| Alt+Left / Alt+Right | Back / forward through jumps (F12, F8, results, Go to Line) | ✓ |
+| Ctrl+Alt+Shift+Up / Down | Move the lines under the cursors (selections move along) | ✓ |
+| Ctrl+Shift+D | Duplicate the lines under the cursors (cursors go to the copy) | ✓ |
+| Ctrl+Shift+K | Delete the lines under the cursors | ✓ |
 | Ctrl+Space | Word completion (also opens by itself after 2 letters; Tab/Enter accept, Esc closes) | ✓ |
 | Ctrl+/ | Toggle comment (`//` in C, `#` in Makefiles and scripts) | ✓ |
 | Shift+Tab | Outdent the lines under the cursors | ✓ |
@@ -306,7 +321,7 @@ blinking at 530 ms while the window has focus, steady when it doesn't.
       Turbo-style dialogs with shadows (Save As, New File/Folder, Rename, Go to Line),
       Replace in the find box, explorer new/rename/delete, files changed by other programs
       reload when cedit gets focus back (asks if there are unsaved changes; Undo restores).
-      Yes/no prompts still use the system message box (Turbo-style versions later).
+      (Yes/no prompts became Turbo-style in M7.)
 - [x] **M6 — Build integration**: F9 builds, Ctrl+F9 builds and runs, in the background with
       output streaming into a panel under the panes (resizable, Ctrl+J). Commands per project
       (palette: Set Build / Run Command, stored in projects.ini) with $file $name $dir;
@@ -324,8 +339,27 @@ blinking at 530 ms while the window has focus, steady when it doesn't.
       completion with types and prototypes, parameter hints in calls; CRT effect (off by
       default): render target + quarter-size glow, scanlines on font pixel rows, vignette.
 
-**Maybe later**: key remapping in settings.ini, terminal backend, Unicode
-wide characters, a macOS `.app` bundle.
+- [x] **M9 — Navigation & line editing**: find in files (Ctrl+Shift+F) into the output
+      panel (smart case, open files searched as edited, skips hidden/vendor/build folders and
+      binaries, F8/Enter open results), go to definition (F12: body first, again for the
+      prototype; members, locals, macros; tested in `tests/test_csense.c`), jump history
+      (Alt+Left/Right, also after F8 and Go to Line), move/duplicate/delete lines with
+      multiple cursors, trailing whitespace trimmed and final line break added on save
+      (settings `trim_trailing_whitespace`, `final_newline`).
+
+- [x] **M10 — Python & finer sizes**: Python highlighting (triple-quoted strings across
+      lines, string prefixes, decorators, soft `match`/`case`), indent after `:` / open
+      bracket and out after return/pass/break/continue/raise, `else`/`elif`/`except`/`finally`
+      and closing brackets line up as they are typed, keyword completion, F9 = py_compile,
+      Ctrl+F9 = `python -u`, traceback lines parsed for F8. Font XGA 12×23 added (sizes 23,
+      69, 92; steps now 8–25%). Shift+wheel / horizontal wheel scrolls sideways.
+
+**Next ideas**: word wrap, Unicode wide characters, highlighting for Makefiles/shell/INI/
+Markdown, bookmarks (Turbo-style), a whitespace-visible toggle, project-wide replace, go to
+symbol in file, `#include` → open header with F12, CI for Linux/macOS, an About box (the font
+credit promised in Fonts), code folding, a gdb front end.
+
+**Maybe later**: key remapping in settings.ini, terminal backend, a macOS `.app` bundle.
 
 ## Risks / notes
 

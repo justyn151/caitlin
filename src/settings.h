@@ -19,6 +19,8 @@ typedef struct {
     int cursor_blink;   /* 1/0, -1 = default (on) */
     int restore_session; /* 1/0, -1 = default (on) */
     int crt;            /* CRT effect: 1/0, -1 = default (off) */
+    int trim_whitespace; /* drop spaces at line ends when saving: 1/0, -1 = default (on) */
+    int final_newline;  /* end the file with a line break when saving: 1/0, -1 = default (on) */
 } Settings;
 
 /* settings.ini's full path (malloc'd), or NULL. */

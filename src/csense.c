@@ -593,3 +593,143 @@ void cs_detail(const CDecl *d, char *buf, size_t cap)
     }
     snprintf(buf, cap, "%s", s ? s : "");
 }
+
+/* ---- go to definition ---- */
+
+static bool in_decls(const CDecl *d, const CDecl *arr, int n)
+{
+    uintptr_t p = (uintptr_t)d, a = (uintptr_t)arr;
+    return n > 0 && p >= a && p < a + (size_t)n * sizeof *arr;
+}
+
+/* Does d live in f (a declaration, a parameter of one, or a struct field)? */
+static bool owns(const CFile *f, const CDecl *d)
+{
+    if (in_decls(d, f->decls, f->ndecls))
+        return true;
+    for (int i = 0; i < f->ndecls; i++)
+        if (in_decls(d, f->decls[i].params, f->decls[i].nparams))
+            return true;
+    for (int i = 0; i < f->naggs; i++)
+        if (in_decls(d, f->aggs[i]->fields, f->aggs[i]->nfields))
+            return true;
+    return false;
+}
+
+static const CFile *owner(const CSense *s, const CDecl *d)
+{
+    if (s->cur && owns(s->cur, d))
+        return s->cur;
+    for (int i = 0; i < s->nfiles; i++)
+        if (owns(s->files[i], d))
+            return s->files[i];
+    return NULL;
+}
+
+/* A function declaration that has a body in f. */
+static bool has_body(const CFile *f, const CDecl *d)
+{
+    if (!in_decls(d, f->decls, f->ndecls))
+        return false;
+    int idx = (int)(d - f->decls);
+    for (int i = 0; i < f->nbodies; i++)
+        if (f->bodies[i].fn == idx)
+            return true;
+    return false;
+}
+
+typedef struct {
+    const char *name;
+    size_t n;
+    const CDecl *found;
+} FieldFind;
+
+static void field_find(const CDecl *d, void *ctx)
+{
+    FieldFind *ff = ctx;
+    if (!ff->found && name_is(d->name, ff->name, ff->n))
+        ff->found = d;
+}
+
+#define MAX_DEFS 16
+
+static void add_def(CDef *defs, int *n, const CFile *f, size_t off)
+{
+    for (int i = 0; i < *n; i++)
+        if (defs[i].file == f && defs[i].off == off)
+            return;
+    if (*n < MAX_DEFS)
+        defs[(*n)++] = (CDef){ f, off };
+}
+
+bool cs_definition(const CSense *s, size_t start, size_t end, CDef *out)
+{
+    const char *name = s->text + start;
+    size_t n = end - start;
+    if (n == 0)
+        return false;
+
+    /* a member: after . or -> (spaces and line breaks allowed in between) */
+    size_t p = start;
+    while (p > 0 && (s->text[p - 1] == ' ' || s->text[p - 1] == '\t' || s->text[p - 1] == '\n' ||
+                     s->text[p - 1] == '\r'))
+        p--;
+    if ((p >= 1 && s->text[p - 1] == '.') || (p >= 2 && s->text[p - 1] == '>' && s->text[p - 2] == '-')) {
+        FieldFind ff = { name, n, NULL };
+        if (!cs_members(s, p, field_find, &ff) || !ff.found)
+            return false;
+        const CFile *f = owner(s, ff.found);
+        if (!f)
+            return false;
+        *out = (CDef){ f, ff.found->off };
+        return true;
+    }
+
+    /* a local or a parameter: declared in this file */
+    CScope sc;
+    cs_scope_open(&sc, s, start);
+    const CDecl *d = cs_lookup(&sc, name, n);
+    if (d && (owns(&sc.locals, d) || (sc.fn && in_decls(d, sc.fn->params, sc.fn->nparams)))) {
+        *out = (CDef){ s->cur, d->off };
+        cs_scope_close(&sc);
+        return true;
+    }
+    cs_scope_close(&sc);
+    if (!d)
+        return false;
+
+    /* a global: bodies first, then what lookup found, then the other declarations */
+    CDef defs[MAX_DEFS];
+    int nd = 0;
+    for (int pass = 0; pass < 3; pass++) {
+        if (pass == 1) {
+            const CFile *f = owner(s, d);
+            if (f)
+                add_def(defs, &nd, f, d->off);
+            continue;
+        }
+        for (int i = -1; i < s->nfiles; i++) {
+            const CFile *f = i < 0 ? s->cur : s->files[i];
+            if (!f)
+                continue;
+            for (const CDecl *c = cfile_find(f, name, n); c; c = cfile_next(f, c)) {
+                if (c->kind == CK_LOCAL || c->kind == CK_PARAM || c->kind == CK_FIELD)
+                    continue;
+                if (i >= 0 && c->is_static && c != d)
+                    continue; /* another file's own */
+                if (pass == 0 ? has_body(f, c) : !has_body(f, c))
+                    add_def(defs, &nd, f, c->off);
+            }
+        }
+    }
+    if (nd == 0)
+        return false;
+    int pick = 0;
+    for (int i = 0; i < nd; i++)
+        if (defs[i].file == s->cur && defs[i].off == start) {
+            pick = (i + 1) % nd;
+            break;
+        }
+    *out = defs[pick];
+    return true;
+}

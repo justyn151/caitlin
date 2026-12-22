@@ -10,7 +10,7 @@ keys you already know (Ctrl+S, Ctrl+C, Ctrl+Z…), and runs on Windows, Linux an
 
 ## Features
 
-- **The look**: authentic IBM EGA/VGA/XGA bitmap fonts, crisp at every size (12 size
+- **The look**: authentic IBM EGA/VGA/XGA bitmap fonts, crisp at every size (14 size
   steps, Ctrl+Plus/Minus or Ctrl+wheel). Two themes: **Classic** (navy blue) and
   **Dark** (light gray on black, soft colors). DOS-style blinking underscore cursor.
 - **No menus, no status bar**: just framed panes. Tabs sit in each pane's top border; line,
@@ -18,10 +18,14 @@ keys you already know (Ctrl+S, Ctrl+C, Ctrl+Z…), and runs on Windows, Linux an
 - **Explorer** sidebar with a folder tree, **tabs**, and **split** panes (side by side or
   stacked), resizable with the mouse or Alt+Shift+arrows.
 - **Editing**: undo/redo, selections, system clipboard, incremental find with match count,
-  C syntax highlighting, overwrite mode.
+  C and Python syntax highlighting, overwrite mode, Shift+wheel scrolls sideways.
 - **C comfort**: auto-indent after `{`, `}` lines up with its `{`, matching bracket
   highlight and jump, toggle comment, indent/outdent selected lines, smart Home,
   Backspace removes a whole indent level, Tab follows the file's tabs-or-spaces style.
+- **Python**: highlighting (docstrings, f-strings, decorators), indent after `:` and out
+  after `return`/`pass`/`break`, `else:`/`elif`/`except`/`finally` line up with their block
+  when you type the colon, keyword completion; F9 checks the syntax, Ctrl+F9 runs the file,
+  and F8 walks the traceback.
 - **Command palette** (Ctrl+Shift+P or F1) with every command, **quick open** (Ctrl+P),
   Go to Line, Save As, Replace, and new/rename/delete in the explorer, in Turbo-style
   dialogs with drop shadows.
@@ -31,7 +35,14 @@ keys you already know (Ctrl+S, Ctrl+C, Ctrl+Z…), and runs on Windows, Linux an
   variable's type; inside a call, a line above the cursor shows the parameters with the
   current one highlighted (Esc hides it, Ctrl+Shift+Space brings it back). It parses about
   120 MB of C a second and gets 95-98% of member lists right in cedit and SDL (none wrong;
-  the rest it leaves out, e.g. inside macros).
+  the rest it leaves out, e.g. inside macros). **F12 goes to the definition** of the name at
+  the cursor (a function's body, a struct member, a local, a macro...); F12 again goes to the
+  prototype, and Alt+Left / Alt+Right go back and forward.
+- **Find in files** (Ctrl+Shift+F): every matching line in the folder, listed in the bottom
+  panel; Enter or F8 opens each one.
+- **Line editing**: move lines up/down, duplicate, delete, with any number of cursors.
+- **Tidy saves**: trailing spaces are removed and a final line break is added when saving
+  (both can be turned off in the settings; Undo brings the spaces back).
 - **CRT effect** (off by default): scanlines, a soft glow and dark corners. F1 > *View:
   Toggle CRT Effect*, or `crt_effect=1` in the settings.
 - **Multiple cursors**: Ctrl+D (next occurrence), Alt+click, Ctrl+Alt+Up/Down.
@@ -64,7 +75,7 @@ platforms, so there is nothing else to install.
 make                # debug build   -> build/debug/cedit
 make release        # optimized     -> build/release/cedit
 make run            # build and start
-make test           # unit tests (gap buffer, undo/redo, find)
+make test           # unit tests (gap buffer, undo/redo, find, C code sense)
 make clean          # remove builds (keeps the prepared SDL3)
 ```
 
@@ -97,6 +108,11 @@ You can also drop files onto the window.
 | Shift + movement keys | Select |
 | Ctrl+F, F3 / Shift+F3 | Find, next / previous match |
 | Ctrl+H | Replace (Enter: one, Ctrl+Enter: all) |
+| Ctrl+Shift+F | Find in files (results in the bottom panel, F8 / Enter open them) |
+| F12 | Go to definition (again: the prototype) |
+| Alt+Left / Alt+Right | Back / forward (after F12, F8, Go to Line) |
+| Ctrl+Alt+Shift+Up / Down | Move lines up / down |
+| Ctrl+Shift+D / Ctrl+Shift+K | Duplicate lines / delete lines |
 | F9 / Ctrl+F9 | Build / build and run (press again to stop) |
 | F8 / Shift+F8 | Next / previous error |
 | Ctrl+J | Output panel: go to it, press again to hide it |
@@ -106,6 +122,7 @@ You can also drop files onto the window.
 | Ctrl+Left / Right, Ctrl+Backspace / Delete | Move / delete by word |
 | Ctrl+Up / Down | Jump to the previous / next blank line (block by block) |
 | Alt+Up / Down | Scroll without moving the cursor |
+| Shift+wheel | Scroll sideways (a tilting wheel or a touchpad swipe works too) |
 | Ctrl+Space | Completion (opens by itself while typing, and after `.` `->` in C) |
 | Ctrl+Shift+Space | Show the parameter hint again |
 | Ctrl+/ | Comment / uncomment lines |
@@ -132,10 +149,11 @@ cedit.
 F9 saves your files and runs the build command in the explorer's folder; Ctrl+F9 also runs
 the program afterwards. Without any setup:
 
-| | Build (F9) | Run (Ctrl+F9) |
+| Current file | Build (F9) | Run (Ctrl+F9) |
 |---|---|---|
-| Folder has a `Makefile` | `make` | `make run` if the Makefile has a `run` target |
-| No Makefile | `gcc -Wall -g -o $dir/$name $file` (g++ for C++ files) | the program just built |
+| Python (`.py`) | `python -m py_compile $file` (a syntax check) | `python -u $file` (`python3` off Windows) |
+| Other, folder has a `Makefile` | `make` | `make run` if the Makefile has a `run` target |
+| Other, no Makefile | `gcc -Wall -g -o $dir/$name $file` (g++ for C++ files) | the program just built |
 
 To use your own command, open the palette (F1) and choose **Build: Set Build Command** (or
 **Set Run Command**), e.g. `gcc -o main main.c`. Each project folder remembers its own
@@ -144,13 +162,14 @@ extension and `$dir` its folder; leave it empty to go back to the default. Comma
 through the system shell, so `&&` and pipes work.
 
 The program's output shows in the panel. It can't read keyboard input there (`scanf` gets
-end-of-file), so run interactive programs from a terminal.
+end-of-file; Python's `input()` too), so run interactive programs from a terminal.
 
 ## Settings
 
 F1 > **Open Settings** opens `settings.ini` in the editor; saving it applies the changes
-right away. It holds the theme, font size, tab width, line numbers, autocomplete, CRT effect, cursor
-blink, whether to reopen the last session, and the window size. It lives in
+right away. It holds the theme, font size, tab width, line numbers, autocomplete, trimming
+trailing whitespace and adding a final line break on save, CRT effect, cursor blink, whether
+to reopen the last session, and the window size. It lives in
 `%APPDATA%\cedit` on Windows, `~/.local/share/cedit` on Linux and `~/Library/Application
 Support/cedit` on macOS, next to the recent files lists and `projects.ini` (per-folder build
 commands and sessions).

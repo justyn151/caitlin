@@ -569,6 +569,16 @@ void cindex_check(void)
     X.need_stat = true;
 }
 
+const char *cindex_path(const CFile *f)
+{
+    if (f && X.cur_ok && f == &X.cur)
+        return X.path;
+    for (int i = 0; f && i < X.n; i++)
+        if (X.e[i].parsed && f == &X.e[i].cf)
+            return X.e[i].path;
+    return NULL;
+}
+
 void cindex_saved(const char *path)
 {
     char *p = dup_norm(path, strlen(path));

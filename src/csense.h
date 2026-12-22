@@ -44,6 +44,20 @@ typedef struct {
 /* The call whose argument list contains pos. */
 bool cs_signature(const CSense *s, size_t pos, CSig *out);
 
+/* A place where a name is declared. */
+typedef struct {
+    const CFile *file;          /* s->cur or one of s->files */
+    size_t off;                 /* offset of the name in that file */
+} CDef;
+
+/* Where the name text[start, end) is declared, for "go to definition": a
+ * member after . or ->, a local or parameter, or a global. For globals,
+ * functions with a body come first, then the other declarations of the name
+ * (prototypes, externs, the macro); when the name at start is itself one of
+ * them, the next one is returned, so asking again cycles definition ->
+ * prototype -> definition. */
+bool cs_definition(const CSense *s, size_t start, size_t end, CDef *out);
+
 /* A short description for completion lists: a variable's type, a function's prototype... */
 void cs_detail(const CDecl *d, char *buf, size_t cap);
 

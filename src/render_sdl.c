@@ -28,25 +28,28 @@ typedef struct {
     int scale;
 } Step;
 
-enum { F_EGA, F_VGA, F_XGA, FONT_COUNT };
-static const Font *const g_fonts[FONT_COUNT] = { &font_ega_8x14, &font_vga_8x16, &font_xga_12x20 };
+enum { F_EGA, F_VGA, F_XGA, F_XGA23, FONT_COUNT };
+static const Font *const g_fonts[FONT_COUNT] = { &font_ega_8x14, &font_vga_8x16, &font_xga_12x20,
+                                                 &font_xga_12x23 };
 static Atlas g_atlas[FONT_COUNT];
 
 /* Sizes, by cell height: every step is a whole-number scale of a real font,
- * and the three fonts interleave so no step jumps much. */
+ * and the four fonts interleave so each step is 8-25% bigger than the last. */
 static const Step g_steps[] = {
-    {F_EGA, 1}, /* 14 px */
-    {F_VGA, 1}, /* 16 */
-    {F_XGA, 1}, /* 20 */
-    {F_EGA, 2}, /* 28 */
-    {F_VGA, 2}, /* 32 */
-    {F_XGA, 2}, /* 40 */
-    {F_VGA, 3}, /* 48 */
-    {F_EGA, 4}, /* 56 */
-    {F_XGA, 3}, /* 60 */
-    {F_VGA, 4}, /* 64 */
-    {F_XGA, 4}, /* 80 */
-    {F_VGA, 6}, /* 96 */
+    {F_EGA, 1},   /* 14 px */
+    {F_VGA, 1},   /* 16 */
+    {F_XGA, 1},   /* 20 */
+    {F_XGA23, 1}, /* 23 */
+    {F_EGA, 2},   /* 28 */
+    {F_VGA, 2},   /* 32 */
+    {F_XGA, 2},   /* 40 */
+    {F_VGA, 3},   /* 48 */
+    {F_EGA, 4},   /* 56 */
+    {F_VGA, 4},   /* 64 */
+    {F_XGA23, 3}, /* 69 */
+    {F_XGA, 4},   /* 80 */
+    {F_XGA23, 4}, /* 92 */
+    {F_EGA, 8},   /* 112 */
 };
 #define STEP_COUNT ((int)(sizeof g_steps / sizeof g_steps[0]))
 

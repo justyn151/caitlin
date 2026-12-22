@@ -46,7 +46,8 @@ typedef struct Doc {
     const char *name;   /* base name, points into path */
     bool crlf;          /* file uses CRLF line endings (converted to LF in memory) */
     bool bom;           /* file started with a UTF-8 byte order mark */
-    bool is_c;          /* highlight as C */
+    Lang lang;          /* highlighting, indenting, comments */
+    bool is_c;          /* lang == LANG_C: code sense */
     bool indent_tabs;   /* Tab key inserts '\t' (else spaces) */
     bool modified;      /* differs from the last save (follows undo/redo) */
     bool is_new;        /* file didn't exist yet; created on first save */

@@ -19,6 +19,7 @@ typedef struct {
 extern const Font font_ega_8x14;
 extern const Font font_vga_8x16;
 extern const Font font_xga_12x20;
+extern const Font font_xga_12x23;
 
 /* Index of the glyph for codepoint cp, or -1 if the font doesn't have it. */
 int font_glyph_index(const Font *f, uint32_t cp);

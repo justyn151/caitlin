@@ -31,4 +31,8 @@ void cindex_saved(const char *path);
 bool cindex_sense(const void *key, unsigned version, const char *path, const char *text, size_t len,
                   CSense *out);
 
+/* The path of a file in the last cindex_sense result (with / separators), or
+ * NULL for the built-in C library. */
+const char *cindex_path(const CFile *f);
+
 #endif
