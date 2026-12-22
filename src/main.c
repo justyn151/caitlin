@@ -121,7 +121,7 @@ int main(int argc, char **argv)
         {"home", KEY_HOME}, {"end", KEY_END}, {"pgup", KEY_PAGE_UP}, {"pgdn", KEY_PAGE_DOWN},
         {"bs", KEY_BACKSPACE}, {"del", KEY_DELETE}, {"tab", KEY_TAB}, {"ins", KEY_INSERT},
         {"enter", KEY_ENTER}, {"esc", KEY_ESCAPE}, {"f1", KEY_F1}, {"f2", KEY_F2}, {"f3", KEY_F3}, {"f5", KEY_F5},
-        {"f8", KEY_F8}, {"f9", KEY_F9}, {"f12", KEY_F12},
+        {"f7", KEY_F7}, {"f8", KEY_F8}, {"f9", KEY_F9}, {"f12", KEY_F12},
     };
     const char *typed = getenv("CEDIT_TYPE");
     if (typed)

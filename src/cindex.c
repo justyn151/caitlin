@@ -636,3 +636,58 @@ bool cindex_sense(const void *key, unsigned version, const char *path, const cha
     *out = (CSense){ X.view, nv, X.cur_ok ? &X.cur : NULL, text, len };
     return true;
 }
+
+char *cindex_include(const char *from, const char *name, bool angle)
+{
+    char *f = dup_norm(from, strlen(from));
+    CInclude inc = { name, angle };
+    char *p = f ? resolve(f, &inc) : NULL;
+    free(f);
+    return p;
+}
+
+#define MAX_INC_DIRS 64
+
+void cindex_include_dirs(void (*fn)(const char *dir, void *ctx), void *ctx)
+{
+    char *dirs[MAX_INC_DIRS];
+    int ndirs = 0;
+    bool *seen = calloc((size_t)X.n + 1, sizeof *seen);
+    int *queue = malloc(((size_t)X.n + 1) * sizeof *queue);
+    if (seen && queue && X.cur_ok && X.path) {
+        int nq = 0;
+        for (int qi = -1; qi < nq; qi++) { /* -1: the document itself */
+            const CFile *f = qi < 0 ? &X.cur : &X.e[queue[qi]].cf;
+            const char *from = qi < 0 ? X.path : X.e[queue[qi]].path;
+            for (int k = 0; k < f->nincs; k++) {
+                char *p = resolve(from, &f->incs[k]);
+                if (!p)
+                    continue;
+                Entry *e = find_entry(p);
+                if (e && e->parsed && !seen[e - X.e]) {
+                    seen[e - X.e] = true;
+                    queue[nq++] = (int)(e - X.e);
+                }
+                const char *tail = f->incs[k].path;
+                while (tail[0] == '.' && tail[1] == '/')
+                    tail += 2;
+                if (ends_with_path(p, tail) && ndirs < MAX_INC_DIRS) {
+                    p[strlen(p) - strlen(tail) - 1] = '\0'; /* the folder "SDL3/SDL.h" starts from */
+                    bool have = false;
+                    for (int i = 0; i < ndirs && !have; i++)
+                        have = path_cmp(dirs[i], p) == 0;
+                    if (!have) {
+                        fn(p, ctx);
+                        dirs[ndirs++] = p;
+                        continue;
+                    }
+                }
+                free(p);
+            }
+        }
+    }
+    for (int i = 0; i < ndirs; i++)
+        free(dirs[i]);
+    free(seen);
+    free(queue);
+}

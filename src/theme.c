@@ -44,6 +44,10 @@ const Theme theme_classic = {
 
     .error = 0xFF5555,
     .warning = 0x55FFFF,
+
+    .added = 0x55FF55,
+    .changed = 0x55FFFF,
+    .deleted = 0xFF5555,
 };
 
 /* Dark: black background, light gray text, white keywords. Soft accents
@@ -90,4 +94,8 @@ const Theme theme_dark = {
 
     .error = 0xFF6B6B,
     .warning = 0xE5C07B,
+
+    .added = 0x7EC07E,
+    .changed = 0x5FA8D3,
+    .deleted = 0xFF6B6B,
 };

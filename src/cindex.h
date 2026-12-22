@@ -35,4 +35,12 @@ bool cindex_sense(const void *key, unsigned version, const char *path, const cha
  * NULL for the built-in C library. */
 const char *cindex_path(const CFile *f);
 
+/* The header an #include in file `from` names (malloc'd, with / separators), or NULL
+ * when it isn't in the folder. Uses the header list of the last cindex_sense. */
+char *cindex_include(const char *from, const char *name, bool angle);
+
+/* Calls fn once for each folder that the #includes of the last cindex_sense's document,
+ * and of the headers they lead to, need in the compiler's search path. */
+void cindex_include_dirs(void (*fn)(const char *dir, void *ctx), void *ctx);
+
 #endif

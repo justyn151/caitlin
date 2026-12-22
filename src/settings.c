@@ -29,7 +29,7 @@ void settings_load(Settings *s)
     memset(s, 0, sizeof *s);
     s->line_numbers = -1;
     s->autocomplete = s->cursor_blink = s->restore_session = s->crt = -1;
-    s->trim_whitespace = s->final_newline = s->vim = -1;
+    s->trim_whitespace = s->final_newline = s->vim = s->inline_errors = s->git_marks = -1;
 
     char *path = config_file("settings.ini");
     char *text = NULL;
@@ -75,6 +75,8 @@ void settings_load(Settings *s)
         else if (strcmp(key, "trim_trailing_whitespace") == 0) s->trim_whitespace = iv ? 1 : 0;
         else if (strcmp(key, "final_newline") == 0) s->final_newline = iv ? 1 : 0;
         else if (strcmp(key, "vim_mode") == 0) s->vim = iv ? 1 : 0;
+        else if (strcmp(key, "inline_errors") == 0) s->inline_errors = iv ? 1 : 0;
+        else if (strcmp(key, "git_marks") == 0) s->git_marks = iv ? 1 : 0;
     }
     if (have == 15) {
         s->has_window = true;
@@ -89,7 +91,7 @@ void settings_save(const Settings *s)
     if (!path)
         return;
 
-    char text[4096];
+    char text[8192];
     int n = snprintf(text, sizeof text,
         "# cedit settings\n"
         "#\n"
@@ -130,6 +132,12 @@ void settings_save(const Settings *s)
         "# F1 > \"Toggle Vim Mode\" switches too.\n"
         "vim_mode=%d\n"
         "\n"
+        "# Errors next to the code while you type (C with gcc, Python): 1 = on, 0 = off.\n"
+        "inline_errors=%d\n"
+        "\n"
+        "# Marks in the left border at lines changed since the last git commit: 1 = on, 0 = off.\n"
+        "git_marks=%d\n"
+        "\n"
         "# CRT effect: scanlines and a soft glow, like an old monitor. 1 = on, 0 = off.\n"
         "crt_effect=%d\n"
         "\n"
@@ -147,6 +155,7 @@ void settings_save(const Settings *s)
         s->theme[0] ? s->theme : "Classic", s->font[0] ? s->font : "IBM", s->font_height, s->line_numbers > 0 ? 1 : 0,
         s->tab_width > 0 ? s->tab_width : 4, s->autocomplete != 0 ? 1 : 0,
         s->trim_whitespace != 0 ? 1 : 0, s->final_newline != 0 ? 1 : 0, s->vim > 0 ? 1 : 0,
+        s->inline_errors != 0 ? 1 : 0, s->git_marks != 0 ? 1 : 0,
         s->crt > 0 ? 1 : 0,
         s->cursor_blink != 0 ? 1 : 0,
         s->restore_session != 0 ? 1 : 0, s->sidebar_w,

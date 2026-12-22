@@ -23,6 +23,8 @@ typedef struct {
     int trim_whitespace; /* drop spaces at line ends when saving: 1/0, -1 = default (on) */
     int final_newline;  /* end the file with a line break when saving: 1/0, -1 = default (on) */
     int vim;            /* vim keys: 1/0, -1 = default (off) */
+    int inline_errors;  /* errors next to the code while typing: 1/0, -1 = default (on) */
+    int git_marks;      /* marks at lines changed since the last commit: 1/0, -1 = default (on) */
 } Settings;
 
 /* settings.ini's full path (malloc'd), or NULL. */

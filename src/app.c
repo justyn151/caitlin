@@ -7,8 +7,10 @@
 #include "app.h"
 #include "build.h"
 #include "cindex.h"
+#include "diag.h"
 #include "doc.h"
 #include "explorer.h"
+#include "linediff.h"
 #include "process.h"
 #include "render.h"
 #include "syntax.h"
@@ -102,6 +104,8 @@ static struct {
     bool restore_session; /* settings: reopen a folder's files */
     bool trim_whitespace; /* settings: drop spaces at line ends when saving */
     bool final_newline; /* settings: end files with a line break when saving */
+    bool inline_errors; /* settings: check the code in the background, errors next to it */
+    bool git_marks;     /* settings: mark lines changed since the last commit */
     bool quit;          /* the Quit command was chosen */
     char note[96];      /* a short message in the focused pane's bottom border, until the next key */
 
@@ -191,6 +195,21 @@ static void swap_forget(int i);
 static void swap_tick(void);
 static void swap_recover(void);
 static void recent_file_opened(const char *path);
+static void marks_opened(int i);
+static void marks_forget(int i);
+static void marks_edited(Doc *d, size_t pos);
+static void marks_check_soon(int i, int delay);
+static void marks_refresh_git(void);
+static void marks_from_build(int i);
+static bool marks_tick(void);
+static int marks_timeout(uint64_t now);
+static void marks_shutdown(void);
+static const Diag *marks_diag(int i, size_t line);
+static int marks_hunks(int i, const LineHunk **out);
+static uint32_t marks_change(const LineHunk *h, int n, size_t line, size_t nlines, uint32_t *color);
+static void set_inline_errors(bool on);
+static void goto_diag(Tab *t, bool forward);
+static bool goto_include(Tab *t);
 static void recent_load(const char *name, char **list, int *n);
 static void recent_free(void);
 static char *normalize_root(const char *root);
@@ -801,6 +820,7 @@ static void on_doc_change(Doc *d, size_t pos, size_t ndel, size_t nins)
             }
         }
     A.edit_serial++;
+    marks_edited(d, pos);
     swap_changed(d);
 }
 
@@ -845,6 +865,7 @@ static int open_doc_raw(const char *path)
         return -1;
     }
     A.docs[i] = d;
+    marks_opened(i);
     return i;
 }
 
@@ -975,8 +996,10 @@ static bool save_doc(Doc *d)
         tidy_doc(d, A.trim_whitespace && !is_markdown(d->path), A.final_newline);
     if (doc_save(d, err, sizeof err)) {
         for (int i = 0; i < MAX_DOCS; i++)
-            if (A.docs[i] == d)
+            if (A.docs[i] == d) {
                 swap_forget(i);
+                marks_check_soon(i, 0);
+            }
         if (is_settings_file(d->path))
             reload_settings();
         cindex_saved(d->path);
@@ -1019,6 +1042,7 @@ static bool close_tab(int pane, int idx)
 
     if (views_of(doc) == 0) {
         swap_forget(doc);
+        marks_forget(doc);
         doc_close(d);
         A.edit_serial++; /* cached find counts may point at it */
         A.docs[doc] = NULL;
@@ -2327,15 +2351,16 @@ static bool code_at(Doc *d, size_t pos)
     return in_code(roles, i - 1);
 }
 
-/* The code index's view of t's document (C files only). */
-static bool sense_for(Tab *t, CSense *s)
+/* The code index's view of a document (C files only). */
+static bool sense_doc(Doc *d, CSense *s)
 {
-    Doc *d = tab_doc(t);
     size_t len = buf_len(&d->buf);
     if (!d->is_c || len > SENSE_MAX)
         return false;
     return cindex_sense(d, d->version, d->path, buf_contiguous(&d->buf), len, s);
 }
+
+static bool sense_for(Tab *t, CSense *s) { return sense_doc(tab_doc(t), s); }
 
 static void ac_push(const char *w, size_t n, const char *prefix, size_t np, size_t dist, const char *detail)
 {
@@ -2781,6 +2806,8 @@ bool app_init(const char *root, int nfiles, char **files)
     A.blink = true;
     A.autocomplete = true;
     A.restore_session = true;
+    A.inline_errors = true;
+    A.git_marks = true;
     A.line_numbers = false;
     A.split_frac = 0.5f;
     A.win_focused = true;
@@ -2818,6 +2845,7 @@ void app_shutdown(void)
 {
     for (int i = 0; i < MAX_DOCS; i++) /* a normal exit: the swap copies go */
         swap_forget(i);
+    marks_shutdown();
     recent_free();
     free(FC.at);
     memset(&FC, 0, sizeof FC);
@@ -2877,6 +2905,9 @@ void app_apply_settings(const Settings *s)
     A.restore_session = s->restore_session != 0;
     A.trim_whitespace = s->trim_whitespace != 0;
     A.final_newline = s->final_newline != 0;
+    A.git_marks = s->git_marks != 0;
+    if (A.inline_errors != (s->inline_errors != 0))
+        set_inline_errors(s->inline_errors != 0);
     render_set_crt(s->crt > 0);
     vim_enable(s->vim > 0);
 }
@@ -2913,6 +2944,8 @@ void app_store_settings(Settings *s)
     s->sidebar_w = A.side_w;
     s->crt = render_crt() ? 1 : 0;
     s->vim = vim_enabled() ? 1 : 0;
+    s->inline_errors = A.inline_errors ? 1 : 0;
+    s->git_marks = A.git_marks ? 1 : 0;
 }
 
 uint32_t app_clear_color(void)
@@ -3233,15 +3266,22 @@ static void draw_pane(Screen *s, int pi, bool focused)
     size_t br_a = SIZE_MAX, br_b = SIZE_MAX; /* bracket at the cursor and its partner */
     if (focused && !bracket_pair(d, pc->head, &br_a, &br_b))
         br_a = br_b = SIZE_MAX;
+    const LineHunk *hunks;
+    int nhunks = marks_hunks(tab->doc, &hunks);
     SynState st = doc_syn_state(d, tab->top);
     for (int row = 0; row < bh; row++) {
         size_t li = tab->top + (size_t)row;
         if (li >= nlines)
             break;
+        const Diag *dg = marks_diag(tab->doc, li);
+        uint32_t dg_fg = dg && dg->kind == LOC_ERROR ? t->error : t->warning;
+        uint32_t mark_fg, mark = marks_change(hunks, nhunks, li, nlines, &mark_fg);
+        if (mark)
+            screen_put(s, r.x, by + row, mark, mark_fg, t->bg, 0);
         if (gw) {
             char num[32];
             snprintf(num, sizeof num, "%*zu ", (gw - 1) & 15, (li + 1) % 100000000);
-            screen_text(s, bx, by + row, gw, num, t->gutter, t->bg, 0);
+            screen_text(s, bx, by + row, gw, num, dg ? dg_fg : t->gutter, t->bg, 0);
         }
         const char *text;
         size_t len = get_line(d, li, &text);
@@ -3273,6 +3313,11 @@ static void draw_pane(Screen *s, int pi, bool focused)
             marks = A.marks;
         }
         draw_line(s, bx + gw, by + row, tw, tab->left, text, len, roles, marks, eol_sel);
+        if (dg) { /* the message after the code, or at least a mark at the right edge */
+            int at = clampi(col_of(d, le) - tab->left + 2, 0, tw - 1);
+            screen_text(s, p->text_x + at, by + row, 1, "\xE2\x97\x84", dg_fg, t->bg, 0); /* ◄ */
+            screen_text(s, p->text_x + at + 2, by + row, tw - at - 2, dg->msg, dg_fg, t->bg, 0);
+        }
 
         /* extra cursors on this line */
         if (focused && tab->ncurs > 1)
@@ -3314,8 +3359,18 @@ static void draw_pane(Screen *s, int pi, bool focused)
                  d->is_new ? "New  " : "", syntax_lang_name(d->lang), d->crlf ? "CRLF" : "LF");
     int klen = text_width(kind);
     int kx = r.x + r.w - 2 - klen;
-    if (kx > r.x + 2 + ilen)
+    bool kind_fits = kx > r.x + 2 + ilen;
+    if (kind_fits)
         screen_text(s, kx, r.y + r.h - 1, klen, kind, t->info, t->bg, 0);
+    /* the cursor line's error between them: it may not fit next to the code */
+    const Diag *here = focused && !cmdline ? marks_diag(tab->doc, cline) : NULL;
+    int room = (kind_fits ? kx : r.x + r.w - 2) - (r.x + 2 + ilen) - 3;
+    if (here && room > 8) {
+        int w = screen_text(s, r.x + 3 + ilen, r.y + r.h - 1, room, here->msg,
+                            here->kind == LOC_ERROR ? t->error : t->warning, t->bg, 0);
+        screen_put(s, r.x + 2 + ilen, r.y + r.h - 1, ' ', t->info, t->bg, 0);
+        screen_put(s, r.x + 3 + ilen + w, r.y + r.h - 1, ' ', t->info, t->bg, 0);
+    }
 
     if (focused && cmdline) { /* the cursor is on the : line */
         s->cursor_visible = true;
@@ -3561,7 +3616,7 @@ static void toggle_explorer_focus(void)
 /* ---- dialogs: command palette, quick open, prompts ------------------------------------ */
 
 enum { DLG_NONE, DLG_PALETTE, DLG_QUICKOPEN, DLG_GOTO, DLG_SAVEAS, DLG_NEWFILE, DLG_NEWFOLDER, DLG_RENAME,
-       DLG_BUILDCMD, DLG_RUNCMD, DLG_RECENT, DLG_FOLDER, DLG_FINDFILES };
+       DLG_BUILDCMD, DLG_RUNCMD, DLG_RECENT, DLG_FOLDER, DLG_FINDFILES, DLG_SYMBOL };
 
 #define DLG_ROWS      14
 #define DLG_TEXT      1024
@@ -3573,6 +3628,11 @@ typedef struct {
     void (*run)(void);
 } Command;
 
+typedef struct {
+    char *detail;               /* the declaration */
+    size_t off;                 /* where its name is in the file */
+} Symbol;
+
 static struct {
     int kind;
     const char *title;
@@ -3582,6 +3642,7 @@ static struct {
     char *target;               /* folder for New File/Folder, path for Rename */
     char **files;               /* quick open: paths relative to the root */
     int nfiles, files_cap;
+    Symbol *syms;               /* go to symbol: one per entry of files, which has the names */
     int *shown, nshown;         /* filtered list: indexes into commands or files */
     int sel, top;
     int list_x, list_y, list_w, list_rows; /* for mouse clicks */
@@ -3637,10 +3698,15 @@ static const char *rel_to_root(const char *path)
 
 static void dlg_free_files(void)
 {
-    for (int i = 0; i < D.nfiles; i++)
+    for (int i = 0; i < D.nfiles; i++) {
         free(D.files[i]);
+        if (D.syms)
+            free(D.syms[i].detail);
+    }
     free(D.files);
+    free(D.syms);
     D.files = NULL;
+    D.syms = NULL;
     D.nfiles = D.files_cap = 0;
 }
 
@@ -3719,10 +3785,10 @@ static void collect_recent(bool folders)
 }
 
 /* Fuzzy match: the query's letters in order, case-insensitive; spaces ignored.
- * Lower is better, -1 = no match. Matches at word starts and close together win. */
+ * Lower is better, always positive; -1 = no match. Matches at word starts and close together win. */
 static int fuzzy_score(const char *s, const char *q)
 {
-    int score = 0, last = -1;
+    int score = 3 * DLG_TEXT, last = -1; /* the bonuses below never take it under 0 */
     size_t i = 0;
     for (const char *p = q; *p; p++) {
         if (*p == ' ')
@@ -3804,7 +3870,8 @@ static void dlg_filter(void)
 
 static bool dlg_has_list(void)
 {
-    return D.kind == DLG_PALETTE || D.kind == DLG_QUICKOPEN || D.kind == DLG_RECENT || D.kind == DLG_FOLDER;
+    return D.kind == DLG_PALETTE || D.kind == DLG_QUICKOPEN || D.kind == DLG_RECENT || D.kind == DLG_FOLDER ||
+           D.kind == DLG_SYMBOL;
 }
 
 static void dlg_open(int kind, const char *title, const char *text, const char *hint)
@@ -4004,6 +4071,7 @@ static void docs_renamed(const char *from, const char *to)
             strcat(np, d->path + n);
             doc_set_path(d, np);
             free(np);
+            marks_opened(i);
         }
     }
 }
@@ -4465,6 +4533,7 @@ static void open_folder(const char *path)
     }
     for (int i = 0; i < MAX_DOCS; i++) {
         swap_forget(i);
+        marks_forget(i);
         doc_close(A.docs[i]);
         A.edit_serial++;
         A.docs[i] = NULL;
@@ -4507,6 +4576,16 @@ static void dlg_accept(void)
         if (path)
             open_path_in_pane(path);
         free(path);
+        return;
+    }
+    if (kind == DLG_SYMBOL) {
+        Tab *t = focused_tab();
+        size_t off = D.nshown ? D.syms[D.shown[D.sel]].off : SIZE_MAX;
+        dlg_close();
+        if (t && off != SIZE_MAX) {
+            nav_record();
+            show_at(tab_doc(t)->path, off, 0, 0);
+        }
         return;
     }
     if (kind == DLG_RECENT) {
@@ -4613,6 +4692,7 @@ static void dlg_accept(void)
                 doc_set_path(d, old);
                 d->is_new = was_new;
             } else {
+                marks_opened(t->doc);
                 explorer_reveal(path);
             }
         }
@@ -4789,6 +4869,11 @@ static void draw_dialog(Screen *s)
                 int kl = text_width(cmd[i].keys);
                 screen_text(s, x + 3, ry, w - 6 - kl - 1, cmd[i].name, fg, bg, 0);
                 screen_text(s, x + w - 3 - kl, ry, kl, cmd[i].keys, fg, bg, 0);
+            } else if (D.kind == DLG_SYMBOL) {
+                int used = screen_text(s, x + 3, ry, w - 6, D.files[i], fg, bg, ATTR_BOLD);
+                if (used + 2 < w - 6)
+                    screen_text(s, x + 3 + used + 2, ry, w - 6 - used - 2, D.syms[i].detail,
+                                sel ? fg : t->dialog_hint, bg, 0);
             } else {
                 /* file name first, then its folder */
                 const char *f = D.files[i], *base = f;
@@ -5235,6 +5320,9 @@ static void out_finish(int code)
         snprintf(O.status, sizeof O.status, "Exit code %d", code);
     }
     out_add_str(msg, ok ? OUTK_DONE : OUTK_FAIL);
+    for (int i = 0; i < MAX_DOCS && O.phase == OUT_BUILD; i++)
+        if (A.docs[i])
+            marks_from_build(i);
 
     bool run = O.phase == OUT_BUILD && ok && O.run_after;
     O.phase = OUT_IDLE;
@@ -5246,10 +5334,10 @@ static void out_finish(int code)
 bool app_poll(void)
 {
     swap_tick();
+    bool changed = marks_tick();
     if (!O.proc)
-        return false;
+        return changed;
     char buf[8192];
-    bool changed = false;
     long r;
     for (int i = 0; i < 64 && (r = proc_read(O.proc, buf, sizeof buf)) > 0; i++) {
         out_feed(buf, (size_t)r);
@@ -5308,6 +5396,9 @@ static void out_next_error(bool forward)
             return;
         }
     }
+    Tab *t = current_tab(); /* nothing there: the inline errors */
+    if (t)
+        goto_diag(t, forward);
 }
 
 static void out_focus(void)
@@ -5639,12 +5730,723 @@ static void cmd_find_in_files(void)
              "All files but vendor/, build/, hidden ones. Smart case. F8: next result");
 }
 
+/* ---- inline errors and git change marks ------------------------------------------------- *
+ * A second after the last edit (and when a file is opened or saved), a copy of the
+ * document goes through the compiler's syntax check in the background; the messages show
+ * at the ends of their lines. F9's messages show there too. The change marks in the left
+ * border compare the document with the version in the last git commit. Both only look at
+ * the documents on screen. */
+
+#define CHECK_DELAY_MS 1000
+#define CHECK_MAX_SIZE (4u << 20)
+#define JOB_MAX_OUTPUT (32u << 20)
+
+typedef struct {
+    Proc *proc;
+    int doc;            /* index into A.docs */
+    unsigned version;   /* of the document when the job started */
+    char *out;
+    size_t n, cap;
+} Job;
+
+typedef struct {
+    DiagList live;      /* from the background check */
+    DiagList built;     /* from the last F9 */
+    bool live_ok;       /* the check works for this file */
+    bool told;          /* said that it doesn't */
+    uint64_t check_due; /* 0 = nothing to check */
+    size_t nlines;      /* line count before the next edit */
+
+    bool want_base;     /* ask git for the committed version */
+    char *base;         /* that version, LF line ends; NULL = none */
+    size_t base_len;
+    LineHunk *hunks;    /* base -> document, for hunks_version */
+    int nhunks;
+    bool hunks_ok;
+    unsigned hunks_version;
+} FileMarks;
+
+static FileMarks FM[MAX_DOCS];
+static Job g_check, g_git;
+static bool g_no_compiler[3]; /* by Lang: it could not be started, don't try again */
+
+static void job_end(Job *j)
+{
+    proc_free(j->proc);
+    free(j->out);
+    memset(j, 0, sizeof *j);
+}
+
+/* Collects output; true once the process has ended. */
+static bool job_done(Job *j, int *code)
+{
+    char buf[16384];
+    bool ended = proc_exited(j->proc, code);
+    long r;
+    for (int i = 0; (ended || i < 64) && (r = proc_read(j->proc, buf, sizeof buf)) > 0; i++) {
+        if (j->n + (size_t)r > JOB_MAX_OUTPUT)
+            break;
+        if (j->n + (size_t)r > j->cap) {
+            size_t cap = (j->n + (size_t)r) * 2;
+            char *p = realloc(j->out, cap);
+            if (!p)
+                break;
+            j->out = p;
+            j->cap = cap;
+        }
+        memcpy(j->out + j->n, buf, (size_t)r);
+        j->n += (size_t)r;
+    }
+    return ended;
+}
+
+/* Runs cmd in cedit's settings folder: a program with the compiler's or git's name in
+ * the folder being edited must never run by itself. */
+static bool job_start(Job *j, const char *cmd, int doc)
+{
+    char err[256];
+    char *dir = plat_config_dir();
+    memset(j, 0, sizeof *j);
+    if (dir)
+        j->proc = proc_start(cmd, dir, err, sizeof err);
+    free(dir);
+    j->doc = doc;
+    j->version = A.docs[doc]->version;
+    return j->proc != NULL;
+}
+
+/* A command line, built with quoted arguments. */
+typedef struct {
+    char s[7000];       /* cmd.exe takes 8191 characters */
+    size_t n;
+    bool ok;
+} CmdLine;
+
+static void cmd_put(CmdLine *c, const char *s)
+{
+    size_t n = strlen(s);
+    if (c->n + n >= sizeof c->s) {
+        c->ok = false;
+        return;
+    }
+    memcpy(c->s + c->n, s, n + 1);
+    c->n += n;
+}
+
+/* Adds pre + path as one argument the shell leaves alone. */
+static void cmd_arg(CmdLine *c, const char *pre, const char *path)
+{
+    const char *parts[] = { pre, path };
+    cmd_put(c, ON_WINDOWS ? " \"" : " '");
+    for (int k = 0; k < 2; k++)
+        for (const char *p = parts[k]; *p; p++) {
+            char one[2] = { *p, 0 };
+            if (ON_WINDOWS && (*p == '%' || *p == '"'))
+                c->ok = false; /* cmd.exe would expand it, even in quotes */
+            else if (ON_WINDOWS && *p == '\\')
+                cmd_put(c, "/"); /* "C:\" would escape the quote */
+            else if (!ON_WINDOWS && *p == '\'')
+                cmd_put(c, "'\\''");
+            else
+                cmd_put(c, one);
+        }
+    cmd_put(c, ON_WINDOWS ? "\"" : "'");
+}
+
+static void marks_forget(int i)
+{
+    FileMarks *f = &FM[i];
+    if (g_check.proc && g_check.doc == i)
+        job_end(&g_check);
+    if (g_git.proc && g_git.doc == i)
+        job_end(&g_git);
+    diag_clear(&f->live);
+    diag_clear(&f->built);
+    free(f->base);
+    free(f->hunks);
+    memset(f, 0, sizeof *f);
+}
+
+/* Can this file be checked? Headers can't: many only compile after others. */
+static bool checkable(const Doc *d)
+{
+    const char *dot = strrchr(d->path, '.');
+    if (d->lang == LANG_PYTHON)
+        return !g_no_compiler[LANG_PYTHON];
+    return d->is_c && dot && (strcmp(dot, ".c") == 0 || is_cpp(d->path)) && !g_no_compiler[LANG_C];
+}
+
+static void marks_check_soon(int i, int delay)
+{
+    if (A.inline_errors && checkable(A.docs[i]))
+        FM[i].check_due = plat_ticks_ms() + (uint64_t)delay;
+}
+
+/* The compiler messages of the last build for doc i. */
+static void marks_from_build(int i)
+{
+    FileMarks *f = &FM[i];
+    diag_clear(&f->built);
+    if (O.shown != OUT_BUILD)
+        return;
+    for (int k = 0; k < O.n; k++) {
+        const OutLine *l = &O.lines[k];
+        if (!l->file || (l->kind != LOC_ERROR && l->kind != LOC_WARNING) || l->line < 1)
+            continue;
+        char *full = plat_full_path(l->file);
+        if (full && strcmp(full, A.docs[i]->path) == 0) {
+            char msg[400];
+            diag_message(l->text, msg, sizeof msg);
+            diag_add(&f->built, (size_t)l->line - 1, l->col, l->kind, msg);
+        }
+        free(full);
+    }
+}
+
+static void marks_opened(int i)
+{
+    marks_forget(i);
+    FM[i].want_base = true;
+    FM[i].nlines = buf_line_count(&A.docs[i]->buf);
+    marks_from_build(i);
+    marks_check_soon(i, 0);
+}
+
+/* Files may have been committed or changed outside cedit. */
+static void marks_refresh_git(void)
+{
+    for (int i = 0; i < MAX_DOCS; i++)
+        if (A.docs[i])
+            FM[i].want_base = true;
+}
+
+/* From on_doc_change: messages move with their lines until the next check. */
+static void marks_edited(Doc *d, size_t pos)
+{
+    for (int i = 0; i < MAX_DOCS; i++) {
+        if (A.docs[i] != d)
+            continue;
+        FileMarks *f = &FM[i];
+        size_t now = buf_line_count(&d->buf), before = f->nlines, line = buf_line_of(&d->buf, pos);
+        f->nlines = now;
+        diag_edit(&f->live, line, before > now ? before - now : 0, now > before ? now - before : 0);
+        if (f->live_ok)
+            diag_clear(&f->built); /* the check has newer news */
+        else
+            diag_edit(&f->built, line, before > now ? before - now : 0, now > before ? now - before : 0);
+        marks_check_soon(i, CHECK_DELAY_MS);
+    }
+}
+
+/* The message to show for a line, or NULL. */
+static const Diag *marks_diag(int i, size_t line)
+{
+    if (!A.inline_errors)
+        return NULL;
+    const Diag *a = diag_at(&FM[i].live, line), *b = diag_at(&FM[i].built, line);
+    return !a ? b : b && b->kind > a->kind ? b : a;
+}
+
+/* ---- the compiler check ---- */
+
+/* The copy that is checked: check-<process id>.c in the settings folder. */
+static char *check_file(const Doc *d, char *base, size_t cap)
+{
+    snprintf(base, cap, "check-%ld%s", proc_self_pid(),
+             d->lang == LANG_PYTHON ? ".py" : is_cpp(d->path) ? ".cpp" : ".c");
+    char *dir = plat_config_dir(), *p = dir ? path_join(dir, base) : NULL;
+    free(dir);
+    return p;
+}
+
+static void check_add_dir(const char *dir, void *ctx)
+{
+    CmdLine *c = ctx, before = *c;
+    cmd_put(c, " -idirafter"); /* after the system's folders: a project's own <string.h> stays out */
+    cmd_arg(c, "", dir);
+    if (!c->ok || c->n > sizeof c->s - 1200) /* no room, or a name cmd.exe can't take: skip it */
+        *c = before;
+}
+
+static void check_start(int i)
+{
+    Doc *d = A.docs[i];
+    FM[i].check_due = 0;
+    size_t len = buf_len(&d->buf);
+    if (len > CHECK_MAX_SIZE)
+        return;
+    char base[64], err[256];
+    char *copy = check_file(d, base, sizeof base), *dir = path_dir(d->path);
+    CmdLine c = { "", 0, true };
+    if (d->lang == LANG_PYTHON) { /* -I: nothing is imported from the current folder */
+        cmd_put(&c, ON_WINDOWS ? "python" : "python3");
+        cmd_put(&c, " -I -c \"import ast,sys;ast.parse(open(sys.argv[1],'rb').read(),sys.argv[1])\"");
+    } else {
+        cmd_put(&c, is_cpp(d->path) ? "g++" : "gcc");
+        cmd_put(&c, " -fsyntax-only -Wall -iquote");
+        cmd_arg(&c, "", dir ? dir : ".");
+        CSense sn;
+        if (sense_doc(d, &sn))
+            cindex_include_dirs(check_add_dir, &c);
+    }
+    if (copy)
+        cmd_arg(&c, "", copy);
+    if (copy && dir && c.ok && plat_write_file_atomic(copy, buf_contiguous(&d->buf), len, err, sizeof err) &&
+        !job_start(&g_check, c.s, i))
+        plat_remove(copy);
+    free(copy);
+    free(dir);
+}
+
+static void check_finish(int code)
+{
+    int i = g_check.doc;
+    Doc *d = A.docs[i];
+    FileMarks *f = &FM[i];
+    char base[64], missing[128];
+    char *copy = check_file(d, base, sizeof base);
+    if (copy)
+        plat_remove(copy);
+    free(copy);
+    if (d->version == g_check.version && A.inline_errors) { /* else: edited meanwhile, it runs again */
+        DiagList l = { 0 };
+        diag_parse(&l, g_check.out ? g_check.out : "", g_check.n, base, missing, sizeof missing);
+        char note[sizeof A.note] = "";
+        f->live_ok = !missing[0] && (code == 0 || l.n > 0);
+        if (missing[0])
+            snprintf(note, sizeof note, "No errors as you type: %.30s not found (F9 builds)", missing);
+        else if (!f->live_ok && !strstr(g_check.out ? g_check.out : "", "error")) {
+            /* nothing about the code at all: the compiler isn't there */
+            g_no_compiler[d->lang] = true;
+            snprintf(note, sizeof note, "No errors as you type: %s not found",
+                     d->lang == LANG_PYTHON ? "python" : is_cpp(d->path) ? "g++" : "gcc");
+        }
+        if (!f->live_ok)
+            diag_clear(&l);
+        else
+            diag_clear(&f->built);
+        if (note[0] && !f->told) {
+            snprintf(A.note, sizeof A.note, "%s", note);
+            f->told = true;
+        }
+        diag_clear(&f->live);
+        f->live = l;
+    }
+    job_end(&g_check);
+}
+
+/* ---- git ---- */
+
+static void base_start(int i)
+{
+    Doc *d = A.docs[i];
+    FM[i].want_base = false;
+    char *dir = path_dir(d->path);
+    CmdLine c = { "", 0, true };
+    cmd_put(&c, "git -C");
+    cmd_arg(&c, "", dir ? dir : ".");
+    cmd_put(&c, " cat-file blob");
+    cmd_arg(&c, "HEAD:./", d->name);
+    if (dir && c.ok)
+        job_start(&g_git, c.s, i);
+    free(dir);
+}
+
+static void base_finish(int code)
+{
+    FileMarks *f = &FM[g_git.doc];
+    free(f->base);
+    f->base = NULL;
+    f->hunks_ok = false;
+    if (code == 0 && (g_git.out || (g_git.out = malloc(1)))) { /* as the document holds it: no BOM, LF */
+        char *s = g_git.out;
+        size_t r = g_git.n >= 3 && memcmp(s, "\xEF\xBB\xBF", 3) == 0 ? 3 : 0, w = 0;
+        for (; r < g_git.n; r++)
+            if (s[r] != '\r' || r + 1 >= g_git.n || s[r + 1] != '\n')
+                s[w++] = s[r];
+        f->base = s;
+        f->base_len = w;
+        g_git.out = NULL;
+    }
+    job_end(&g_git);
+}
+
+/* What changed in doc i since the last commit; 0 when it isn't in one. */
+static int marks_hunks(int i, const LineHunk **out)
+{
+    FileMarks *f = &FM[i];
+    Doc *d = A.docs[i];
+    *out = NULL;
+    if (!A.git_marks || !f->base)
+        return 0;
+    if (!f->hunks_ok || f->hunks_version != d->version) {
+        free(f->hunks);
+        f->hunks = NULL;
+        f->nhunks = 0;
+        linediff(f->base, f->base_len, buf_contiguous(&d->buf), buf_len(&d->buf), &f->hunks, &f->nhunks);
+        f->hunks_ok = true;
+        f->hunks_version = d->version;
+    }
+    *out = f->hunks;
+    return f->nhunks;
+}
+
+/* The mark in the left border next to a line: 0 = none. */
+static uint32_t marks_change(const LineHunk *h, int n, size_t line, size_t nlines, uint32_t *color)
+{
+    for (int k = 0; k < n && h[k].b0 <= line + 1; k++) {
+        if (h[k].b0 == h[k].b1) { /* deleted lines: at the top of the line after them */
+            if (h[k].b0 == line || (h[k].b0 >= nlines && line + 1 == nlines)) {
+                *color = A.theme->deleted;
+                return h[k].b0 == line ? 0x2580u : 0x2584u; /* ▀ ▄ */
+            }
+        } else if (line >= h[k].b0 && line < h[k].b1) {
+            *color = h[k].a0 == h[k].a1 ? A.theme->added : A.theme->changed;
+            return 0x258Cu; /* ▌ */
+        }
+    }
+    return 0;
+}
+
+/* ---- moving between them ---- */
+
+static void marks_go(Tab *t, size_t line, long col)
+{
+    Doc *d = tab_doc(t);
+    size_t nl = buf_line_count(&d->buf);
+    line = line < nl ? line : nl - 1;
+    size_t pos = indent_end(d, line);
+    if (col > 0) {
+        pos = buf_line_start(&d->buf, line) + (size_t)col - 1;
+        pos = pos < buf_line_end(&d->buf, line) ? pos : buf_line_end(&d->buf, line);
+    }
+    nav_record();
+    show_at(d->path, pos, 0, 0);
+}
+
+/* F7 / Shift+F7: the next or previous change since the last commit. */
+static void goto_change(Tab *t, bool forward)
+{
+    const LineHunk *h;
+    int n = marks_hunks(t->doc, &h);
+    if (n == 0) {
+        snprintf(A.note, sizeof A.note, !A.git_marks ? "Git change marks are off"
+                 : FM[t->doc].base ? "No changes since the last commit" : "This file isn't in a git commit");
+        return;
+    }
+    size_t line = buf_line_of(&tab_doc(t)->buf, primary(t)->head), last = buf_line_count(&tab_doc(t)->buf) - 1;
+    int best = forward ? 0 : n - 1; /* around the end */
+    for (int k = 0; k < n; k++) {
+        size_t at = h[k].b0 < last ? h[k].b0 : last;
+        if (forward && at > line) {
+            best = k;
+            break;
+        }
+        if (!forward && at < line)
+            best = k;
+    }
+    marks_go(t, h[best].b0, 0);
+}
+
+/* F8 without a build: the next or previous message in this file. */
+static void goto_diag(Tab *t, bool forward)
+{
+    size_t line = buf_line_of(&tab_doc(t)->buf, primary(t)->head);
+    const Diag *first = NULL, *last = NULL, *before = NULL, *after = NULL;
+    const DiagList *lists[] = { &FM[t->doc].live, &FM[t->doc].built };
+    for (int k = 0; k < 2 && A.inline_errors; k++)
+        for (int i = 0; i < lists[k]->n; i++) {
+            const Diag *g = &lists[k]->v[i];
+            if (!first || g->line < first->line)
+                first = g;
+            if (!last || g->line > last->line)
+                last = g;
+            if (g->line < line && (!before || g->line > before->line))
+                before = g;
+            if (g->line > line && (!after || g->line < after->line))
+                after = g;
+        }
+    const Diag *to = forward ? (after ? after : first) : (before ? before : last);
+    if (to)
+        marks_go(t, to->line, to->col);
+    else
+        snprintf(A.note, sizeof A.note, "No errors");
+}
+
+/* ---- running ---- */
+
+/* The document each pane shows, or -1. */
+static int shown_doc(int pane)
+{
+    Pane *p = &A.panes[pane];
+    return pane < pane_count() && p->ntabs ? p->tabs[p->active].doc : -1;
+}
+
+/* From app_poll: collects finished jobs and starts due ones. True if the screen changed. */
+static bool marks_tick(void)
+{
+    bool changed = false;
+    int code = 0;
+    if (g_check.proc && job_done(&g_check, &code)) {
+        check_finish(code);
+        changed = true;
+    }
+    if (g_git.proc && job_done(&g_git, &code)) {
+        base_finish(code);
+        changed = true;
+    }
+    for (int p = 0; p < MAX_PANES; p++) {
+        int i = shown_doc(p);
+        if (i < 0)
+            continue;
+        if (!g_check.proc && FM[i].check_due && plat_ticks_ms() >= FM[i].check_due)
+            check_start(i);
+        if (!g_git.proc && A.git_marks && FM[i].want_base)
+            base_start(i);
+    }
+    return changed;
+}
+
+/* Milliseconds until marks_tick has something to do, or -1. */
+static int marks_timeout(uint64_t now)
+{
+    if (g_check.proc || g_git.proc)
+        return 30;
+    int t = -1;
+    for (int p = 0; p < MAX_PANES; p++) {
+        int i = shown_doc(p);
+        if (i < 0)
+            continue;
+        if (A.git_marks && FM[i].want_base)
+            return 0;
+        if (FM[i].check_due) {
+            int left = FM[i].check_due > now ? (int)(FM[i].check_due - now) : 0;
+            t = t < 0 || left < t ? left : t;
+        }
+    }
+    return t;
+}
+
+static void marks_shutdown(void)
+{
+    if (g_check.proc) {
+        char base[64];
+        char *copy = check_file(A.docs[g_check.doc], base, sizeof base);
+        job_end(&g_check);
+        if (copy)
+            plat_remove(copy);
+        free(copy);
+    }
+    for (int i = 0; i < MAX_DOCS; i++)
+        marks_forget(i);
+}
+
+static void set_inline_errors(bool on)
+{
+    A.inline_errors = on;
+    for (int i = 0; i < MAX_DOCS; i++) {
+        FM[i].check_due = 0;
+        diag_clear(&FM[i].live);
+        if (A.docs[i])
+            marks_check_soon(i, 0);
+    }
+}
+
+static void cmd_inline_errors(void) { set_inline_errors(!A.inline_errors); }
+static void cmd_git_marks(void) { A.git_marks = !A.git_marks; }
+static void next_change_tab(Tab *t) { goto_change(t, true); }
+static void prev_change_tab(Tab *t) { goto_change(t, false); }
+
+/* ---- go to symbol (Ctrl+Shift+G): the functions, types and globals of this file ---- */
+
+static void sym_add(const char *name, size_t n, const char *detail, size_t off)
+{
+    if (D.nfiles == D.files_cap) {
+        int cap = D.files_cap ? D.files_cap * 2 : 256;
+        char **f = realloc(D.files, (size_t)cap * sizeof *f);
+        if (f)
+            D.files = f;
+        Symbol *s = realloc(D.syms, (size_t)cap * sizeof *s);
+        if (s)
+            D.syms = s;
+        if (!f || !s)
+            return;
+        D.files_cap = cap;
+    }
+    char *copy = malloc(n + 1), *det = dup_str(detail);
+    if (!copy || !det) {
+        free(copy);
+        free(det);
+        return;
+    }
+    memcpy(copy, name, n);
+    copy[n] = '\0';
+    D.files[D.nfiles] = copy;
+    D.syms[D.nfiles++] = (Symbol){ det, off };
+}
+
+/* Declarations the C parser doesn't list by position, and all of Python's: lines that
+ * start with one of the words and a name. */
+static void sym_scan(const char *text, size_t len, bool python)
+{
+    static const char *const c_kw[] = { "struct", "union", "enum", NULL };
+    static const char *const py_kw[] = { "def", "class", NULL };
+    for (size_t i = 0; i < len;) {
+        const char *s = text + i, *nl = memchr(s, '\n', len - i), *e = nl ? nl : text + len, *p = s;
+        i = (size_t)(e - text) + 1;
+        while (python && p < e && (*p == ' ' || *p == '\t'))
+            p++;
+        const char *line = p;
+        const char *lead = python ? "async " : "static ";
+        if ((size_t)(e - p) > strlen(lead) && strncmp(p, lead, strlen(lead)) == 0)
+            p += strlen(lead);
+        for (const char *const *kw = python ? py_kw : c_kw; *kw; kw++) {
+            size_t n = strlen(*kw);
+            if ((size_t)(e - p) <= n || strncmp(p, *kw, n) != 0 || p[n] != ' ')
+                continue;
+            const char *a = p + n;
+            while (a < e && *a == ' ')
+                a++;
+            const char *b = a;
+            while (b < e && is_word_byte(*b))
+                b++;
+            const char *r = b;
+            while (r < e && (*r == ' ' || *r == '\t' || *r == '\r'))
+                r++;
+            if (b == a || (!python && r < e && *r != '{')) /* a variable or function of that type */
+                break;
+            char det[200];
+            snprintf(det, sizeof det, "%.*s", (int)((python ? e : b) - line < 199 ? (python ? e : b) - line : 199), line);
+            sym_add(a, (size_t)(b - a), det, (size_t)(a - text));
+            break;
+        }
+    }
+}
+
+static void collect_symbols(Tab *t)
+{
+    Doc *d = tab_doc(t);
+    size_t len = buf_len(&d->buf);
+    if (d->lang == LANG_PYTHON) {
+        sym_scan(buf_contiguous(&d->buf), len, true);
+        return;
+    }
+    CSense sn;
+    if (!sense_doc(d, &sn) || !sn.cur)
+        return;
+    const CFile *f = sn.cur;
+    bool *body = calloc((size_t)f->ndecls + 1, sizeof *body);
+    if (!body)
+        return;
+    for (int i = 0; i < f->nbodies; i++)
+        if (f->bodies[i].fn >= 0 && f->bodies[i].fn < f->ndecls)
+            body[f->bodies[i].fn] = true;
+    for (int i = 0; i < f->ndecls; i++) {
+        const CDecl *c = &f->decls[i];
+        if (!c->name || (c->kind != CK_FUNC && c->kind != CK_VAR && c->kind != CK_TYPEDEF && c->kind != CK_MACRO))
+            continue;
+        bool skip = false; /* a prototype of a function that is further down */
+        if (c->kind == CK_FUNC && !body[i])
+            for (const CDecl *o = cfile_find(f, c->name, strlen(c->name)); o && !skip; o = cfile_next(f, o))
+                skip = o->kind == CK_FUNC && body[o - f->decls];
+        if (skip)
+            continue;
+        char det[256];
+        cs_detail(c, det, sizeof det);
+        sym_add(c->name, strlen(c->name), c->kind == CK_MACRO && !c->is_func ? "#define" : det, c->off);
+    }
+    free(body);
+    sym_scan(sn.text, sn.len, false);
+}
+
+static int cmp_symbol(const void *a, const void *b)
+{
+    size_t x = D.syms[*(const int *)a].off, y = D.syms[*(const int *)b].off;
+    return x < y ? -1 : x > y;
+}
+
+static void cmd_goto_symbol(void)
+{
+    Tab *t = focused_tab();
+    if (!t)
+        return;
+    dlg_open(DLG_SYMBOL, "Go to Symbol", "", "");
+    collect_symbols(t);
+    if (D.nfiles == 0) {
+        dlg_close();
+        snprintf(A.note, sizeof A.note, tab_doc(t)->lang ? "No functions or types in this file"
+                                                         : "Go to Symbol works in C and Python files");
+        return;
+    }
+    /* in file order, whatever order they were found in */
+    int *order = malloc((size_t)D.nfiles * sizeof *order);
+    char **files = malloc((size_t)D.nfiles * sizeof *files);
+    Symbol *syms = malloc((size_t)D.nfiles * sizeof *syms);
+    if (order && files && syms) {
+        for (int i = 0; i < D.nfiles; i++)
+            order[i] = i;
+        qsort(order, (size_t)D.nfiles, sizeof *order, cmp_symbol);
+        for (int i = 0; i < D.nfiles; i++) {
+            files[i] = D.files[order[i]];
+            syms[i] = D.syms[order[i]];
+        }
+        memcpy(D.files, files, (size_t)D.nfiles * sizeof *files);
+        memcpy(D.syms, syms, (size_t)D.nfiles * sizeof *syms);
+    }
+    free(order);
+    free(files);
+    free(syms);
+    dlg_filter();
+    for (int i = 0; i < D.nshown && D.syms[i].off <= primary(t)->head; i++)
+        D.sel = i; /* start at the one the cursor is in */
+}
+
+/* F12 on an #include line opens that header. False if the line isn't one. */
+static bool goto_include(Tab *t)
+{
+    Doc *d = tab_doc(t);
+    if (!d->is_c)
+        return false;
+    const char *p;
+    get_line(d, buf_line_of(&d->buf, primary(t)->head), &p);
+    while (*p == ' ' || *p == '\t')
+        p++;
+    if (*p++ != '#')
+        return false;
+    while (*p == ' ' || *p == '\t')
+        p++;
+    if (strncmp(p, "include", 7) != 0)
+        return false;
+    p += 7;
+    while (*p == ' ' || *p == '\t')
+        p++;
+    const char *e = *p == '<' ? strchr(p, '>') : *p == '"' ? strchr(p + 1, '"') : NULL;
+    if (!e)
+        return false;
+    bool angle = *p == '<';
+    char name[256];
+    snprintf(name, sizeof name, "%.*s", (int)(e - p - 1 < 255 ? e - p - 1 : 255), p + 1);
+    CSense sn;
+    sense_doc(d, &sn); /* brings the list of headers up to date */
+    char *path = cindex_include(d->path, name, angle);
+    if (path) {
+        nav_record();
+        show_at(path, 0, 0, 0);
+    } else {
+        snprintf(A.note, sizeof A.note, "%.50s isn't in this folder", name);
+    }
+    free(path);
+    return true;
+}
+
 /* ---- go to definition (F12) ---- */
 
 static void goto_definition(Tab *t)
 {
     Doc *d = tab_doc(t);
     size_t head = primary(t)->head, s, e;
+    if (goto_include(t))
+        return;
     if (!word_at(d, head, &s, &e)) {
         snprintf(A.note, sizeof A.note, "No name at the cursor");
         return;
@@ -5921,7 +6723,7 @@ static void cmd_theme_classic(void) { A.theme = &theme_classic; }
 static void cmd_theme_dark(void) { A.theme = &theme_dark; }
 static void cmd_line_numbers(void) { A.line_numbers = !A.line_numbers; }
 static void cmd_focus_explorer(void) { toggle_explorer_focus(); }
-static void cmd_refresh(void) { files_changed(); }
+static void cmd_refresh(void) { files_changed(); marks_refresh_git(); }
 static void cmd_font_ibm(void) { render_set_font(render_font_by_name("IBM")); }
 static void cmd_font_terminus(void) { render_set_font(render_font_by_name("Terminus")); }
 static void cmd_font_bigger(void) { render_set_step(render_step() + 1); }
@@ -5938,6 +6740,8 @@ static void cmd_move_up(void) { with_tab(move_up_tab); }
 static void cmd_move_down(void) { with_tab(move_down_tab); }
 static void cmd_duplicate(void) { with_tab(duplicate_lines); }
 static void cmd_delete_lines(void) { with_tab(delete_lines); }
+static void cmd_next_change(void) { with_tab(next_change_tab); }
+static void cmd_prev_change(void) { with_tab(prev_change_tab); }
 static void cmd_goto_definition(void) { with_tab(goto_definition); }
 static void cmd_back(void) { nav_go(false); }
 static void cmd_forward(void) { nav_go(true); }
@@ -7288,6 +8092,18 @@ static int vim_normal(Tab *t)
         return VP_MORE;
     int key = k[i++];
 
+    if (key == ']' || key == '[') { /* ]c [c: changes since the last commit; ]d [d: errors */
+        if (i >= n)
+            return VP_MORE;
+        if (k[i] == 'c')
+            goto_change(t, key == ']');
+        else if (k[i] == 'd')
+            goto_diag(t, key == ']');
+        else
+            return VP_BAD;
+        return VP_DONE;
+    }
+
     /* operators: d c y > < g~ gu gU */
     char op = 0;
     if (key == 'd' || key == 'c' || key == 'y' || key == '>' || key == '<')
@@ -7998,10 +8814,13 @@ static const Command *commands(int *n)
         { "Search: Replace",                 "Ctrl+H",         cmd_replace },
         { "Search: Find in Files...",        "Ctrl+Shift+F",   cmd_find_in_files },
         { "Go: Go to Line...",               "Ctrl+G",         cmd_goto_line },
+        { "Go: Go to Symbol...",             "Ctrl+Shift+G",   cmd_goto_symbol },
         { "Go: Go to Definition",            "F12",            cmd_goto_definition },
         { "Go: Back",                        "Alt+Left",       cmd_back },
         { "Go: Forward",                     "Alt+Right",      cmd_forward },
         { "Go: Matching Bracket",            "Ctrl+Shift+\\",  cmd_bracket },
+        { "Go: Next Change",                 "F7",             cmd_next_change },
+        { "Go: Previous Change",             "Shift+F7",       cmd_prev_change },
         { "Build: Build",                    "F9",             cmd_build },
         { "Build: Build and Run",            "Ctrl+F9",        cmd_build_run },
         { "Build: Run Without Building",     "",               cmd_run },
@@ -8015,6 +8834,8 @@ static const Command *commands(int *n)
         { "View: Toggle Line Numbers",       "Ctrl+Shift+L",   cmd_line_numbers },
         { "View: Toggle Explorer",           "Ctrl+B",         cmd_toggle_explorer },
         { "View: Toggle Output Panel",       "Ctrl+J, Ctrl+`", cmd_toggle_output },
+        { "View: Toggle Inline Errors",      "",               cmd_inline_errors },
+        { "View: Toggle Git Change Marks",   "",               cmd_git_marks },
         { "View: Focus Explorer / Editor",   "Ctrl+E",         cmd_focus_explorer },
         { "View: Split Side by Side",        "Ctrl+\\",        cmd_split_side },
         { "View: Split Stacked",             "Ctrl+\\",        cmd_split_stack },
@@ -8060,6 +8881,11 @@ static bool handle_global_key(int key, unsigned mods)
     }
     if (key == KEY_F8 && !ctrl && !alt) {
         out_next_error(!shift);
+        return true;
+    }
+    if (key == KEY_F7 && !ctrl && !alt) {
+        if (t)
+            goto_change(t, !shift);
         return true;
     }
     if (key == KEY_F12 && !ctrl && !alt && !shift) {
@@ -8147,7 +8973,10 @@ static bool handle_global_key(int key, unsigned mods)
             cmd_new_file();
         return true;
     case 'g':
-        cmd_goto_line();
+        if (shift)
+            cmd_goto_symbol();
+        else
+            cmd_goto_line();
         return true;
     case '`': /* Ctrl+` (or Ctrl+~), as in VS Code */
     case 'j':
@@ -8254,7 +9083,7 @@ static void handle_explorer_key(int key)
         else if (explorer_parent(A.side_sel) >= 0)
             A.side_sel = explorer_parent(A.side_sel);
         break;
-    case KEY_F5:        files_changed(); break;
+    case KEY_F5:        cmd_refresh(); break;
     case KEY_F2:        cmd_rename(); break;
     case KEY_DELETE:    cmd_delete(); break;
     case KEY_ESCAPE:    focus_pane(A.last_pane); break;
@@ -8764,7 +9593,8 @@ int app_timeout_ms(void)
         if (t < 0 || left < t)
             t = left;
     }
-    return t;
+    int m = marks_timeout(now);
+    return m >= 0 && (t < 0 || m < t) ? m : t;
 }
 
 bool app_handle(const Event *ev)
@@ -8856,6 +9686,7 @@ bool app_handle(const Event *ev)
             ac_close();
         else {
             cindex_check(); /* headers may have changed outside cedit */
+            marks_refresh_git(); /* and there may be a new commit */
             if (!D.kind)
                 check_disk_changes();
         }

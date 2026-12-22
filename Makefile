@@ -73,7 +73,8 @@ endif
 TARGET := $(OUT)/cedit$(EXE)
 
 # ---- rules ---------------------------------------------------------------
-.PHONY: all run release test clean distclean fonts
+TESTS := buffer undo build csense diag
+.PHONY: all run release test $(TESTS:%=test_%) clean distclean fonts
 
 all: $(TARGET) $(SDL_RUNTIME)
 
@@ -90,17 +91,19 @@ run: all
 release:
 	$(MAKE) MODE=release
 
-# Unit tests: plain C, no SDL.
-test:
+# Unit tests: plain C, no SDL. They don't depend on each other: make -j test
+test_buffer_SRC := src/buffer.c
+test_undo_SRC   := src/doc.c src/buffer.c src/syntax.c src/fileio.c
+test_build_SRC  := src/build.c src/process.c
+test_csense_SRC := src/csense.c src/cparse.c
+test_diag_SRC   := src/diag.c src/linediff.c src/build.c
+
+test: $(TESTS:%=test_%)
+
+$(TESTS:%=test_%): test_%:
 	@mkdir -p build/tests
-	$(CC) -std=c11 -Wall -Wextra -g -O1 tests/test_buffer.c src/buffer.c -o build/tests/test_buffer$(EXE)
-	./build/tests/test_buffer$(EXE)
-	$(CC) -std=c11 -Wall -Wextra -g -O1 tests/test_undo.c src/doc.c src/buffer.c src/syntax.c src/fileio.c -o build/tests/test_undo$(EXE)
-	./build/tests/test_undo$(EXE)
-	$(CC) -std=c11 -Wall -Wextra -g -O1 tests/test_build.c src/build.c src/process.c -o build/tests/test_build$(EXE)
-	./build/tests/test_build$(EXE)
-	$(CC) -std=c11 -Wall -Wextra -g -O1 tests/test_csense.c src/csense.c src/cparse.c -o build/tests/test_csense$(EXE)
-	./build/tests/test_csense$(EXE)
+	$(CC) -std=c11 -Wall -Wextra -g -O1 tests/$@.c $($@_SRC) -o build/tests/$@$(EXE)
+	./build/tests/$@$(EXE)
 
 # Regenerate src/font_data.c from the files in fonts/ (only needed when fonts change).
 fonts:

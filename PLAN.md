@@ -90,6 +90,7 @@ Source files (✓ = exists):
 | ✓ `app.h/.c` | workbench + editing commands |
 | ✓ `main.c` | startup, arguments, event loop (drain events → draw once), save settings |
 | ✓ `cparse.h/.c` | small C parser: tokens, `#if` evaluation, declarations, structs, function bodies, locals on demand (no macro expansion) |
+| ✓ `diag.h/.c`, `linediff.h/.c` | compiler messages by line; line differences (Myers), for the git marks (tested in `tests/test_diag.c`) |
 | ✓ `csense.h/.c` | queries: type of an expression before `.`/`->`, members, the call around the cursor and its parameter (tested in `tests/test_csense.c`) |
 | ✓ `cindex.h/.c` | the folder's C files and the headers they include (followed anywhere in the folder), built-in libc, reparsed on change |
 | (palette) | the command list lives in `app.c` (`commands()`); every command is a function there |
@@ -256,8 +257,10 @@ CRT effect (scanlines/glow), off by default: done in M8.
 | Ctrl+F, Enter / Shift+Enter, F3 / Shift+F3 | Find (incremental, smart case, match count) / next / previous | ✓ |
 | Ctrl+H | Replace: Tab switches Find/With, Enter replaces and goes to the next, Ctrl+Enter replaces all | ✓ |
 | Ctrl+G | Go to line (or line:column) | ✓ |
+| Ctrl+Shift+G | Go to symbol in the file (C, Python) | ✓ |
+| F7 / Shift+F7 | Next / previous change since the last git commit | ✓ |
 | Ctrl+Shift+F | Find in files: dialog prefilled with the selection or word; results in the output panel | ✓ |
-| F12 | Go to definition (C): body, then prototype on the next press; members, locals, macros | ✓ |
+| F12 | Go to definition (C): body, then prototype on the next press; members, locals, macros; on an `#include` line: the header | ✓ |
 | Alt+Left / Alt+Right | Back / forward through jumps (F12, F8, results, Go to Line) | ✓ |
 | Ctrl+Alt+Shift+Up / Down | Move the lines under the cursors (selections move along) | ✓ |
 | Ctrl+Shift+D | Duplicate the lines under the cursors (cursors go to the copy) | ✓ |
@@ -351,9 +354,16 @@ blinking at 530 ms while the window has focus, steady when it doesn't.
 - [x] **M12 — Two fonts**: IBM XGA at every size instead of the EGA/VGA/XGA mix, and
       Terminus as the modern choice.
 
+- [x] **M13 — Inline errors, git marks, symbols**: `gcc -fsyntax-only` / Python's parser on a
+      copy of the buffer 1 s after the last edit, on open and on save; messages at the line ends
+      (F9's too), `-idirafter` folders from the code index. Runs in the settings folder, never
+      in the project, so a `gcc.exe` lying there isn't started. Change marks against
+      `HEAD` (`git cat-file`) in the left border, F7 / `]c`. Go to symbol (Ctrl+Shift+G),
+      F12 on `#include`. Fixed: the best fuzzy matches (a prefix) were dropped from lists.
+
 **Next ideas**: word wrap, Unicode wide characters, highlighting for Makefiles/shell/INI/
-Markdown, bookmarks (Turbo-style), a whitespace-visible toggle, project-wide replace, go to
-symbol in file, `#include` → open header with F12, CI for Linux/macOS, an About box (the font
+Markdown, bookmarks (Turbo-style), a whitespace-visible toggle, project-wide replace,
+CI for Linux/macOS, an About box (the font
 credit promised in Fonts), code folding, a gdb front end.
 
 **Maybe later**: key remapping in settings.ini, terminal backend, a macOS `.app` bundle.

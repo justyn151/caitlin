@@ -34,6 +34,9 @@ typedef struct {
 
     /* output panel: compiler errors and warnings */
     uint32_t error, warning;
+
+    /* lines changed since the last git commit, in the pane's left border */
+    uint32_t added, changed, deleted;
 } Theme;
 
 extern const Theme theme_classic;

@@ -26,6 +26,12 @@ keys you already know (Ctrl+S, Ctrl+C, Ctrl+Z…), and runs on Windows, Linux an
   after `return`/`pass`/`break`, `else:`/`elif`/`except`/`finally` line up with their block
   when you type the colon, keyword completion; F9 checks the syntax, Ctrl+F9 runs the file,
   and F8 walks the traceback.
+- **Errors as you type**: a second after you stop typing, cedit runs the compiler's syntax
+  check (`gcc -fsyntax-only`, or Python's parser) in the background and shows each message at
+  the end of its line. Errors from F9 show there too. See [Inline errors](#inline-errors).
+- **Git change marks** in the left border: lines added, changed and deleted since the last
+  commit. F7 / Shift+F7 jump between them.
+- **Go to symbol** (Ctrl+Shift+G): the functions, types and globals of the file, C and Python.
 - **Vim keys**, if you want them (off by default; F1 > *Toggle Vim Mode* or `vim_mode=1`).
   See [Vim mode](#vim-mode).
 - **Command palette** (Ctrl+Shift+P or F1) with every command, **quick open** (Ctrl+P),
@@ -105,18 +111,20 @@ You can also drop files onto the window.
 | Ctrl+Shift+P (or F1) | Command palette: every command, searchable |
 | Ctrl+N / Ctrl+Shift+N | New file / new folder |
 | Ctrl+G | Go to line |
+| Ctrl+Shift+G | Go to symbol: a function, type or global in this file |
 | Ctrl+Z / Ctrl+Y | Undo / redo |
 | Ctrl+X / C / V / A | Cut / copy / paste / select all (no selection: whole line) |
 | Shift + movement keys | Select |
 | Ctrl+F, F3 / Shift+F3 | Find, next / previous match |
 | Ctrl+H | Replace (Enter: one, Ctrl+Enter: all) |
 | Ctrl+Shift+F | Find in files (results in the bottom panel, F8 / Enter open them) |
-| F12 | Go to definition (again: the prototype) |
+| F12 | Go to definition (again: the prototype); on an `#include` line, open the header |
+| F7 / Shift+F7 | Next / previous change since the last git commit |
 | Alt+Left / Alt+Right | Back / forward (after F12, F8, Go to Line) |
 | Ctrl+Alt+Shift+Up / Down | Move lines up / down |
 | Ctrl+Shift+D / Ctrl+Shift+K | Duplicate lines / delete lines |
 | F9 / Ctrl+F9 | Build / build and run (press again to stop) |
-| F8 / Shift+F8 | Next / previous error |
+| F8 / Shift+F8 | Next / previous error (from the build, else the inline errors) |
 | Ctrl+J or Ctrl+` | Output panel: go to it, press again to hide it |
 | Ctrl+D | Select word, then add the next occurrence as a new cursor |
 | Ctrl+Alt+Up / Down, Alt+click | Add a cursor |
@@ -166,6 +174,18 @@ through the system shell, so `&&` and pipes work.
 The program's output shows in the panel. It can't read keyboard input there (`scanf` gets
 end-of-file; Python's `input()` too), so run interactive programs from a terminal.
 
+## Inline errors
+
+For C, C++ and Python files, if `gcc` / `g++` / `python` is on the PATH. The check runs on a copy
+of the text, so nothing has to be saved. cedit finds the project's header folders by itself,
+but it doesn't know the flags in your Makefile: if a header can't be found it says so, and
+only F9's errors are shown. Code that needs `-D` flags may show errors a real build doesn't
+have. Headers themselves aren't checked. A message that doesn't fit next to the code shows in
+the bottom border when the cursor is on its line.
+
+Turn it off with F1 > **View: Toggle Inline Errors** (`inline_errors=0`), and the change marks
+with F1 > **View: Toggle Git Change Marks** (`git_marks=0`).
+
 ## Vim mode
 
 Off by default. Turn it on with F1 > **Edit: Toggle Vim Mode**, or `vim_mode=1` in the
@@ -180,6 +200,7 @@ the keys of a command being typed.
   (`b` and `B` too).
 - **Edits**: `x X s S D C Y p P J r ~ u` Ctrl+R, and `.` repeats the last change (with
   what you typed after it). A change plus its typing is one undo step.
+- **Jumps**: `]c [c` next / previous git change, `]d [d` next / previous inline error.
 - **Search**: `/ ? n N * #` (plain text, smart case, wraps around).
 - **Commands**: `:w :q :q! :wq :x ZZ ZQ :wa :qa :e file :e! :123 :s/old/new/g` (plain
   text; with `%`, `'<,'>` or a line range) `:sp :vs :only :bn :bp gt gT :set nu :make`.
@@ -194,7 +215,7 @@ Not there: regular expressions, named registers, marks, macros, `:g`, block visu
 
 F1 > **Open Settings** opens `settings.ini` in the editor; saving it applies the changes
 right away. It holds the theme, font, font size, tab width, line numbers, autocomplete, trimming
-trailing whitespace and adding a final line break on save, CRT effect, cursor blink, whether
+trailing whitespace and adding a final line break on save, inline errors, git marks, CRT effect, cursor blink, whether
 to reopen the last session, and the window size. It lives in
 `%APPDATA%\cedit` on Windows, `~/.local/share/cedit` on Linux and `~/Library/Application
 Support/cedit` on macOS, next to the recent files lists and `projects.ini` (per-folder build
