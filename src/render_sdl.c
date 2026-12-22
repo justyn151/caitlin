@@ -409,6 +409,8 @@ static void add_edges(const Atlas *a, const Screen *s, const Cell *c, int px, in
         add_line(a, px + cw - 2 * t, py, 2 * t, t, s->edge_light);
     if (c->detail & CORNER_TL)
         add_line(a, px, py, t, t, s->edge_light);
+    if (c->detail & TAB_ACCENT)
+        add_line(a, px, py + t, cw, 2 * t, s->edge_light);
 }
 
 /* A sunken box around some cells of a panel's bottom border, clear of the border's lines. */

@@ -39,8 +39,8 @@ static inline bool rect_contains(Rect r, int x, int y)
 /* Frame around r, double lines when dbl (the focused window, like Turbo). */
 void ui_frame(Screen *s, Rect r, bool dbl, uint32_t fg, uint32_t bg);
 
-/* Frames in the theme's own style: like ui_frame, or in a windowed theme gray panels with
- * a title bar. Draw the frame, then what goes into the border, then ui_edges, which adds the
+/* Frames in the theme's own style: like ui_frame, or in a windowed theme panels with a
+ * title bar. Draw the frame, then what goes into the border, then ui_edges, which adds the
  * 3D lines (nothing in the other themes), then the scrollbar. */
 typedef enum {
     UI_PANE,   /* the panels of the main window */
@@ -56,6 +56,9 @@ typedef struct {
     uint32_t status_bg;
 } UiBar;
 UiBar ui_bar(const Theme *t, bool focused);
+
+/* The current tab in the title bar of a windowed theme. */
+void ui_tab(Screen *s, int x, int y, int w, const char *text, bool focused, const Theme *t);
 
 /* A sunken box (windowed themes): around text in a bottom border, a text field, a button. */
 void ui_status_box(Screen *s, int x, int y, int w, const Theme *t);

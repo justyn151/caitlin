@@ -33,13 +33,14 @@ enum { /* Cell.detail */
     BOX_LEFT  = 1u << 5,
     BOX_RIGHT = 1u << 6,
     TEXT_LOW  = 1u << 7, /* the character a bit lower: centers it between a title bar's lines */
+    TAB_ACCENT = 1u << 8, /* a thick line in edge_light along the top, over everything */
 };
 
 typedef struct {
     uint32_t ch;      /* Unicode codepoint */
     uint32_t fg, bg;  /* 0xRRGGBB */
     uint8_t attr;
-    uint8_t detail;   /* CORNER_, BOX_, TEXT_LOW */
+    uint16_t detail;  /* CORNER_, BOX_, TEXT_LOW, TAB_ACCENT */
     uint16_t edges;   /* EDGE_L(..) | EDGE_T(..) | ... */
 } Cell;
 
@@ -63,6 +64,6 @@ void screen_fill(Screen *s, int x, int y, int w, int h, uint32_t ch, uint32_t fg
 int screen_text(Screen *s, int x, int y, int max_w, const char *utf8,
                 uint32_t fg, uint32_t bg, uint8_t attr);
 /* Adds 3D lines to a cell that is already drawn. */
-void screen_edge(Screen *s, int x, int y, uint16_t edges, uint8_t detail);
+void screen_edge(Screen *s, int x, int y, uint16_t edges, uint16_t detail);
 
 #endif

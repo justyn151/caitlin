@@ -733,3 +733,110 @@ bool cs_definition(const CSense *s, size_t start, size_t end, CDef *out)
     *out = defs[pick];
     return true;
 }
+
+/* ---- what a name refers to ---- */
+
+static bool word_before(const char *text, size_t p, const char *w)
+{
+    size_t n = strlen(w);
+    if (p < n || strncmp(text + p - n, w, n) != 0)
+        return false;
+    char c = p > n ? text[p - n - 1] : ' ';
+    return !(c == '_' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'));
+}
+
+static const CDecl *decl_at(const CDecl *v, int n, size_t off, const char *name, size_t len)
+{
+    for (int i = 0; i < n; i++)
+        if (v[i].off == off && name_is(v[i].name, name, len))
+            return &v[i];
+    return NULL;
+}
+
+/* The local that is declared right at start, if one is. The parser needs to see what
+ * comes after the name to know a declaration. */
+static bool local_declared_at(const CSense *s, size_t start, size_t end)
+{
+    for (int pass = 0; pass < 2; pass++) {
+        const char *stops = pass ? ";" : ";=,)[";
+        size_t p = end;
+        while (p < s->len && !strchr(stops, s->text[p]) && s->text[p] != '\0')
+            p++;
+        if (p >= s->len)
+            return false;
+        CScope sc;
+        cs_scope_open(&sc, s, p + 1);
+        bool found = decl_at(sc.locals.decls, sc.locals.ndecls, start, s->text + start, end - start) != NULL;
+        cs_scope_close(&sc);
+        if (found)
+            return true;
+    }
+    return false;
+}
+
+CRef cs_resolve(const CSense *s, size_t start, size_t end)
+{
+    CRef none = { CR_NONE, NULL, 0, NULL, false };
+    const char *text = s->text, *name = text + start;
+    size_t n = end - start, p = start, q = end;
+    if (n == 0 || !s->cur)
+        return none;
+    while (p > 0 && strchr(" \t\r\n", text[p - 1]) && text[p - 1])
+        p--;
+    while (q < s->len && (text[q] == ' ' || text[q] == '\t'))
+        q++;
+    if (word_before(text, p, "struct") || word_before(text, p, "union") || word_before(text, p, "enum"))
+        return (CRef){ CR_TAG, NULL, 0, NULL, false };
+    char prev = p > 0 ? text[p - 1] : ';';
+    if (word_before(text, p, "goto") || (q < s->len && text[q] == ':' && strchr(";{}:", prev)))
+        return none; /* a label */
+
+    if (prev == '.' || (prev == '>' && p >= 2 && text[p - 2] == '-')) {
+        FieldFind ff = { name, n, NULL };
+        const CFile *f = cs_members(s, p, field_find, &ff) && ff.found ? owner(s, ff.found) : NULL;
+        if (!f)
+            return (CRef){ CR_MEMBER, NULL, 0, NULL, false };
+        return (CRef){ CR_FIELD, f, ff.found->off, ff.found, false };
+    }
+
+    /* the declaration of a member or a parameter */
+    for (int i = 0; i < s->cur->naggs; i++) {
+        const CAgg *a = s->cur->aggs[i];
+        const CDecl *d = a->is_enum ? NULL : decl_at(a->fields, a->nfields, start, name, n);
+        if (d)
+            return (CRef){ CR_FIELD, s->cur, start, d, false };
+        for (int k = 0; k < a->nfields; k++) /* of a function pointer */
+            if ((d = decl_at(a->fields[k].params, a->fields[k].nparams, start, name, n)) != NULL)
+                return (CRef){ CR_LOCAL, s->cur, start, d, false };
+    }
+    for (int i = 0; i < s->cur->ndecls; i++) {
+        const CDecl *d = decl_at(s->cur->decls[i].params, s->cur->decls[i].nparams, start, name, n);
+        if (d)
+            return (CRef){ CR_LOCAL, s->cur, start, d, false };
+    }
+
+    if (body_at(s->cur, start)) {
+        if (local_declared_at(s, start, end))
+            return (CRef){ CR_LOCAL, s->cur, start, NULL, false };
+        CScope sc;
+        cs_scope_open(&sc, s, start);
+        const CDecl *d = cs_lookup(&sc, name, n);
+        bool local = d && (in_decls(d, sc.locals.decls, sc.locals.ndecls) ||
+                           (sc.fn && in_decls(d, sc.fn->params, sc.fn->nparams)));
+        size_t off = local ? d->off : 0;
+        cs_scope_close(&sc);
+        if (local)
+            return (CRef){ CR_LOCAL, s->cur, off, NULL, false };
+    }
+
+    CRef r = { CR_GLOBAL, NULL, 0, NULL, false };
+    CScope sc = { .s = s };
+    r.decl = cs_lookup(&sc, name, n);
+    if (r.decl) {
+        r.file = owner(s, r.decl);
+        r.off = r.decl->off;
+    }
+    for (const CDecl *d = cfile_find(s->cur, name, n); d; d = cfile_next(s->cur, d))
+        r.is_private |= d->is_static && (d->kind == CK_FUNC || d->kind == CK_VAR);
+    return r;
+}

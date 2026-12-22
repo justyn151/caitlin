@@ -73,7 +73,7 @@ endif
 TARGET := $(OUT)/cedit$(EXE)
 
 # ---- rules ---------------------------------------------------------------
-TESTS := buffer undo build csense diag
+TESTS := buffer undo build csense diag syntax refs fold
 .PHONY: all run release test $(TESTS:%=test_%) clean distclean fonts
 
 all: $(TARGET) $(SDL_RUNTIME)
@@ -97,6 +97,9 @@ test_undo_SRC   := src/doc.c src/buffer.c src/syntax.c src/fileio.c
 test_build_SRC  := src/build.c src/process.c
 test_csense_SRC := src/csense.c src/cparse.c
 test_diag_SRC   := src/diag.c src/linediff.c src/build.c
+test_syntax_SRC := src/syntax.c
+test_refs_SRC   := src/refs.c src/csense.c src/cparse.c src/syntax.c
+test_fold_SRC   := src/fold.c src/syntax.c
 
 test: $(TESTS:%=test_%)
 

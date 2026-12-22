@@ -1,4 +1,4 @@
-/* syntax.h - syntax highlighting (C and Python), one line at a time. */
+/* syntax.h - syntax highlighting, one line at a time. */
 #ifndef CEDIT_SYNTAX_H
 #define CEDIT_SYNTAX_H
 
@@ -10,19 +10,31 @@ typedef enum {
     SYN_COMMENT,
     SYN_STRING,
     SYN_NUMBER,
-    SYN_PREPROC,        /* C preprocessor lines, Python decorators */
+    SYN_PREPROC,        /* C preprocessor lines, Python decorators, Makefile directives */
+    /* finer kinds; the older themes give them the color of a keyword or plain text */
+    SYN_CONTROL,        /* if, for, return... */
+    SYN_STDTYPE,        /* size_t, uint8_t, FILE */
+    SYN_TYPE,           /* a name used as a type */
+    SYN_FUNC,           /* a name being called or defined */
+    SYN_MACRO,          /* ALL_CAPS */
+    SYN_KEY,            /* JSON keys, with their quotes */
 } SynRole;
 
 typedef enum {
     LANG_TEXT,          /* no highlighting */
     LANG_C,
     LANG_PYTHON,
+    LANG_MAKE,
+    LANG_MARKDOWN,
+    LANG_JSON,
+    LANG_INI,           /* .ini, .toml, .cfg... */
+    LANG_SHELL,
 } Lang;
 
 /* The language of a file, from its name. */
 Lang syntax_lang(const char *name);
 
-/* "C", "Python" or "Text". */
+/* "C", "Python", "Makefile", ... "Text". */
 const char *syntax_lang_name(Lang lang);
 
 /* State carried from the end of one line to the start of the next. */

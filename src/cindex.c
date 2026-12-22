@@ -333,6 +333,12 @@ static void parse_entry(Entry *e, size_t *bytes)
     size_t len;
     if (plat_read_file(e->path, &text, &len) != FILE_OK)
         return;
+    /* as the editor holds it, or the positions wouldn't match: no BOM, LF line ends */
+    size_t r = len >= 3 && memcmp(text, "\xEF\xBB\xBF", 3) == 0 ? 3 : 0, w = 0;
+    for (; r < len; r++)
+        if (text[r] != '\r' || r + 1 >= len || text[r + 1] != '\n')
+            text[w++] = text[r];
+    len = w;
     if (len <= MAX_FILE_SIZE && *bytes + len <= MAX_BYTES) {
         e->parsed = cparse_file(text, len, &e->cf);
         *bytes += len;

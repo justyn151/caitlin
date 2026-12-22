@@ -42,7 +42,7 @@ void screen_put(Screen *s, int x, int y, uint32_t ch, uint32_t fg, uint32_t bg, 
     c->edges = 0;
 }
 
-void screen_edge(Screen *s, int x, int y, uint16_t edges, uint8_t detail)
+void screen_edge(Screen *s, int x, int y, uint16_t edges, uint16_t detail)
 {
     if (x < 0 || y < 0 || x >= s->cols || y >= s->rows)
         return;

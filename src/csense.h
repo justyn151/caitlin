@@ -58,6 +58,26 @@ typedef struct {
  * prototype -> definition. */
 bool cs_definition(const CSense *s, size_t start, size_t end, CDef *out);
 
+/* What a name in the current file refers to, for renaming. */
+typedef enum {
+    CR_NONE,        /* a goto label, or nothing known */
+    CR_LOCAL,       /* a local or parameter: file and off say which */
+    CR_FIELD,       /* a struct or union member: file and off say which */
+    CR_MEMBER,      /* a member, but the type of what is before . or -> isn't known */
+    CR_GLOBAL,      /* anything at file level; decl is NULL when it isn't declared anywhere */
+    CR_TAG,         /* after struct, union or enum */
+} CRefKind;
+
+typedef struct {
+    CRefKind kind;
+    const CFile *file;
+    size_t off;
+    const CDecl *decl;
+    bool is_private;    /* CR_GLOBAL: the current file has its own static one */
+} CRef;
+
+CRef cs_resolve(const CSense *s, size_t start, size_t end);
+
 /* A short description for completion lists: a variable's type, a function's prototype... */
 void cs_detail(const CDecl *d, char *buf, size_t cap);
 

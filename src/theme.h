@@ -10,11 +10,13 @@ typedef struct {
 
     /* editor text */
     uint32_t bg, text, keyword, comment, string, number, preproc;
+    uint32_t control, std_type, type, func, macro, key; /* finer kinds, see SynRole */
     uint32_t sel_bg, sel_fg;
     uint32_t match_bg, match_fg;     /* find results */
     uint32_t bracket_bg, bracket_fg; /* the bracket matching the one at the cursor */
     uint32_t cursor;
     uint32_t gutter;
+    uint32_t line_bg;                /* the cursor's line; same as bg = not marked */
     bool bold_keywords;
 
     /* pane frames */
@@ -41,6 +43,8 @@ typedef struct {
     /* The windowed look: panels are gray and raised with thin 3D lines, titles are bars,
      * and list_bg, tip_* and bar_* below are used. false: box-drawing frames. */
     bool windowed;
+    bool flat;                              /* windowed, but modern: thin borders, no 3D */
+    uint32_t accent;                        /* flat: the focused tab and button */
     uint32_t face, light, shadow, dark;     /* the panel's gray and its 3D lines */
     uint32_t desktop;                       /* between the panels */
     uint32_t title_bg, title_fg, title_dim; /* focused title bar; dim: the tabs behind */
@@ -52,8 +56,9 @@ typedef struct {
 extern const Theme theme_classic;
 extern const Theme theme_dark;
 extern const Theme theme_visual;
+extern const Theme theme_studio;
 
-#define THEME_COUNT 3
+#define THEME_COUNT 4
 extern const Theme *const themes[THEME_COUNT];
 
 #endif

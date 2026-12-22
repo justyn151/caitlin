@@ -10,19 +10,22 @@ keys you already know (Ctrl+S, Ctrl+C, Ctrl+Z…), and runs on Windows, Linux an
 
 ![cedit, Visual C++ theme, white panes in gray 3D windows](docs/visual.png)
 
+![cedit, Visual Studio theme, folded functions](docs/studio.png)
+
 ## Features
 
 - **The look**: two bitmap fonts, the authentic **IBM** XGA one and the modern
-  **Terminus** (F1 > *Font*), resizable with Ctrl+Plus/Minus or Ctrl+wheel. Three themes: **Classic** (navy blue),
-  **Dark** (light gray on black, soft colors) and **Visual C++** (white paper in gray 3D windows with
-  title bars, like Microsoft's editors of the late 90s). DOS-style blinking underscore cursor, or
-  an upright line in Visual C++.
+  **Terminus** (F1 > *Font*), resizable with Ctrl+Plus/Minus or Ctrl+wheel. Four themes: **Classic** (navy blue),
+  **Dark** (light gray on black, soft colors), **Visual C++** (white paper in gray 3D windows with
+  title bars, like Microsoft's editors of the late 90s) and **Visual Studio** (modern: flat dark panels, a purple
+  accent, functions, types and macros in their own colors, like Visual Studio 2022). DOS-style blinking
+  underscore cursor, or an upright line in the last two.
 - **No menus, no status bar**: just framed panes. Tabs sit in each pane's top border; line,
   column, file type and line endings in the bottom border.
 - **Explorer** sidebar with a folder tree, **tabs**, and **split** panes (side by side or
   stacked), resizable with the mouse or Alt+Shift+arrows.
 - **Editing**: undo/redo, selections, system clipboard, incremental find with match count,
-  C and Python syntax highlighting, overwrite mode, Shift+wheel scrolls sideways.
+  syntax highlighting (C, Python, Makefiles, Markdown, JSON, INI/TOML, shell), overwrite mode, Shift+wheel scrolls sideways.
 - **C comfort**: auto-indent after `{`, `}` lines up with its `{`, matching bracket
   highlight and jump, toggle comment, indent/outdent selected lines, smart Home,
   Backspace removes a whole indent level, Tab follows the file's tabs-or-spaces style.
@@ -52,6 +55,14 @@ keys you already know (Ctrl+S, Ctrl+C, Ctrl+Z…), and runs on Windows, Linux an
   prototype, and Alt+Left / Alt+Right go back and forward.
 - **Find in files** (Ctrl+Shift+F): every matching line in the folder, listed in the bottom
   panel; Enter or F8 opens each one.
+- **Replace in files** (Ctrl+Shift+H) lists every place first. Space leaves one out, F a whole file,
+  Ctrl+Enter replaces the rest. A file that changed in the meantime is left alone, and F1 >
+  *Undo Replace in Files* puts everything back.
+- **Rename symbol** (F2, C): a local is renamed right away; a function, global, type, macro or
+  struct member first shows the list of its uses in the whole folder. Other things with the same
+  name are left out, and doubtful places (comments, members of an unknown type) are listed unticked.
+- **Folding** (Ctrl+Shift+[ and ], or a click next to the line number): `{ }` blocks, Python and
+  other indented blocks, Markdown and INI sections, long comments.
 - **Line editing**: move lines up/down, duplicate, delete, with any number of cursors.
 - **Tidy saves**: trailing spaces are removed and a final line break is added when saving
   (both can be turned off in the settings; Undo brings the spaces back).
@@ -122,6 +133,9 @@ You can also drop files onto the window.
 | Ctrl+F, F3 / Shift+F3 | Find, next / previous match |
 | Ctrl+H | Replace (Enter: one, Ctrl+Enter: all) |
 | Ctrl+Shift+F | Find in files (results in the bottom panel, F8 / Enter open them) |
+| Ctrl+Shift+H | Replace in files (Space: leave one out, Ctrl+Enter: replace) |
+| F2 | Rename the C name at the cursor everywhere |
+| Ctrl+Shift+[ / ] | Fold / unfold the block at the cursor (all: F1 > Fold All) |
 | F12 | Go to definition (again: the prototype); on an `#include` line, open the header |
 | F7 / Shift+F7 | Next / previous change since the last git commit |
 | Alt+Left / Alt+Right | Back / forward (after F12, F8, Go to Line) |
@@ -205,6 +219,7 @@ the keys of a command being typed.
 - **Edits**: `x X s S D C Y p P J r ~ u` Ctrl+R, and `.` repeats the last change (with
   what you typed after it). A change plus its typing is one undo step.
 - **Jumps**: `]c [c` next / previous git change, `]d [d` next / previous inline error.
+- **Folds**: `zc zo za zM zR`.
 - **Search**: `/ ? n N * #` (plain text, smart case, wraps around).
 - **Commands**: `:w :q :q! :wq :x ZZ ZQ :wa :qa :e file :e! :123 :s/old/new/g` (plain
   text; with `%`, `'<,'>` or a line range) `:sp :vs :only :bn :bp gt gT :set nu :make`.

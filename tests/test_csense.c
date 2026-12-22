@@ -3,6 +3,7 @@
  * and real code (cedit's own sources, the SDL3 headers). */
 #include "../src/csense.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -39,6 +40,7 @@ static void headers(const char *const *srcs, int n)
     for (int i = 0; i < n; i++) {
         cparse_file(srcs[i], strlen(srcs[i]), &g_hdr[i]);
         g_hdrp[i] = &g_hdr[i];
+        g_hdrsrc[i] = srcs[i];
         g_nhdr++;
     }
 }
@@ -638,8 +640,75 @@ static void test_definitions(void)
           def_at("void f(void) { nowh|ere(); }"));
 }
 
+/* The kind of the name at | (which must be inside or before the name), and the text at
+ * its declaration for locals and members. */
+static const char *ref_at(const char *src)
+{
+    static char out[64];
+    static const char *kinds[] = { "none", "local", "field", "member", "global", "tag" };
+    const char *bar = strchr(src, '|');
+    size_t pos = (size_t)(bar - src), len = strlen(src) - 1;
+    char *text = malloc(len + 1);
+    memcpy(text, src, pos);
+    memcpy(text + pos, bar + 1, len - pos + 1);
+    CFile cur;
+    cparse_file(text, len, &cur);
+    size_t a = pos, b = pos;
+    while (a > 0 && (isalnum((unsigned char)text[a - 1]) || text[a - 1] == '_'))
+        a--;
+    while (isalnum((unsigned char)text[b]) || text[b] == '_')
+        b++;
+    CSense s = { g_hdrp, g_nhdr, &cur, text, len };
+    CRef r = cs_resolve(&s, a, b);
+    int at = snprintf(out, sizeof out, "%s%s", kinds[r.kind], r.is_private ? " private" : "");
+    if (r.kind == CR_LOCAL || r.kind == CR_FIELD) {
+        const char *t = text;
+        for (int i = 0; i < g_nhdr; i++)
+            if (r.file == g_hdrp[i])
+                t = g_hdrsrc[i];
+        snprintf(out + at, sizeof out - (size_t)at, " %.8s", t + r.off);
+    }
+    cfile_free(&cur);
+    free(text);
+    return out;
+}
+
+#define REF(src, want) CHECK(strcmp(ref_at(src), want) == 0, "%s: got %s", src, ref_at(src))
+
+static void test_refs(void)
+{
+    static const char *const h[] = { "typedef struct Foo { int count; struct Foo *next; } Foo;\nextern int total;\n"
+                                     "static inline int twice(int v) { return v * 2; }\n" };
+    headers(h, 1);
+    REF("int f(int n1)\n{\n    return n|1;\n}\n", "local n1)\n{\n  ");
+    REF("int f(int n|1)\n{\n    return n1;\n}\n", "local n1)\n{\n  ");
+    REF("int x;\nint f(void)\n{\n    int |x = 1;\n    return x;\n}\n", "local x = 1;\n ");
+    REF("int x;\nint f(void)\n{\n    int x = 1;\n    return |x;\n}\n", "local x = 1;\n ");
+    REF("int x;\nint f(void)\n{\n    { int x = 1; }\n    return |x;\n}\n", "global");
+    REF("int f(void)\n{\n    for (int |i = 0; i < 3; i++) ;\n}\n", "local i = 0; i");
+    REF("int f(void)\n{\n    for (int i = 0; i < 3; |i++) ;\n}\n", "local i = 0; i");
+    REF("int f(void)\n{\n    int a, *|bb, c;\n}\n", "local bb, c;\n}");
+    REF("int f(Foo *p)\n{\n    return p->cou|nt;\n}\n", "field count; s");
+    REF("int f(Foo *p)\n{\n    return p->next->cou|nt;\n}\n", "field count; s");
+    REF("int f(void)\n{\n    Foo a = { .cou|nt = 1 };\n}\n", "field count; s");
+    REF("int f(void)\n{\n    return what()->cou|nt;\n}\n", "member");
+    REF("struct A { int cou|nt; };\n", "field count; }");
+    REF("struct A { int count; };\nint count|er;\n", "global");
+    REF("static int hel|per(void) { return 1; }\n", "global private");
+    REF("static int helper(void) { return 1; }\nint g(void) { return hel|per(); }\n", "global private");
+    REF("int g(void) { return tot|al; }\n", "global");
+    REF("int g(void) { return twi|ce(1); }\n", "global");
+    REF("int g(void) { return nowh|ere(1); }\n", "global");
+    REF("int g(struct F|oo *p);\n", "tag");
+    REF("int g(F|oo *p);\n", "global");
+    REF("int g(void)\n{\n    goto ou|t;\nout:\n    return 0;\n}\n", "none");
+    REF("int g(void)\n{\n    goto out;\nou|t:\n    return 0;\n}\n", "none");
+    REF("enum { A|A, BB };\n", "global");
+}
+
 int main(void)
 {
+    test_refs();
     test_definitions();
     test_members();
     test_signatures();
